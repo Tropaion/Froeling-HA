@@ -776,9 +776,9 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
         [ub1: 1]       – unknown byte 1 (ignored)
         [addr: 2]      – unsigned 16-bit parameter address (big-endian)
         [unit: 1]      – single latin-1 unit character (e.g. b'\\xB0' = "°")
-        [digits: 1]    – number of decimal places to display
-        [ub2: 1]       – unknown byte 2 (ignored)
-        [factor: 1]    – unsigned 8-bit scale divisor (0 treated as 1)
+        [digits: 1]    – number of decimal places the controller displays
+        [factor: 2]    – unsigned 16-bit scale divisor of the value
+                         (big-endian, 0 treated as 1)
         [value: 2]     – signed 16-bit current value (big-endian)
         [min: 2]       – signed 16-bit minimum allowed value
         [max: 2]       – signed 16-bit maximum allowed value
@@ -786,7 +786,25 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
         [uw1: 2]       – unknown word (ignored)
         [ub3: 1]       – unknown byte 3 (ignored)
 
-    All numeric values are divided by ``factor`` to get the physical float.
+    The value and its limits are scaled differently:
+
+    - ``value`` is stored in the controller's internal unit and divided by
+      ``factor``: 2 for half degrees, 60 for minutes kept as seconds, 256 for
+      8.8 fixed point, and odd ones such as 14 or 207.
+    - ``min``, ``max`` and ``default`` are stored as the display shows them,
+      as an integer with ``digits`` implied decimals, so they are divided by
+      ``10 ** digits`` and never by ``factor``.
+
+    linux-p4d reads the factor's high byte as an unknown byte and so decodes
+    factor 256 as 1; an earlier version here also divided the limits by the
+    factor, which put a room setpoint of 22 °C above its "maximum" of 15.
+    The rules above were checked against all 372 parameters of a P1 Pellet:
+    with them every value lies inside its limits (except one sensor input
+    set to "none") and 345 values equal their factory default.
+
+    A value finer than its ``digits`` (38 / 256 = 0.1484…, shown as 0.15) is
+    rounded to them.  With ``digits == 0`` it is left alone, so a half step
+    of the factor (22.5 °C) is not lost.
 
     Parameters
     ----------
@@ -816,10 +834,9 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
     # Byte 4: display decimal digits.
     digits: int = payload[4]
 
-    # Byte 5: unknown, skip.
-
-    # Byte 6: scale factor (unsigned 8-bit).
-    factor_raw: int = payload[6]
+    # Bytes 5-6: scale factor of the value (unsigned 16-bit, big-endian).
+    # 0 would divide by zero and means "unscaled".
+    (factor_raw,) = struct.unpack(">H", payload[5:7])
     factor: int = factor_raw if factor_raw != 0 else 1
 
     # Bytes 7-8: current value (signed 16-bit).
@@ -831,11 +848,18 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
     # Bytes 13-14: default value (signed 16-bit).
     (raw_default,) = struct.unpack(">h", payload[13:15])
 
-    # Convert raw integers to physical floats by applying the scale factor.
-    value         = raw_value   / factor
-    min_value     = raw_min     / factor
-    max_value     = raw_max     / factor
-    default_value = raw_default / factor
+    # The value is in the controller's internal unit: divide by the factor,
+    # then round to the decimals the controller shows (see the docstring).
+    value: float = raw_value / factor
+    if digits > 0:
+        value = round(value, digits)
+
+    # The limits and the default are display values with `digits` implied
+    # decimals: 9999 with two digits is 99.99.  The factor does not apply.
+    limit_scale: int = 10 ** digits
+    min_value     = raw_min     / limit_scale
+    max_value     = raw_max     / limit_scale
+    default_value = raw_default / limit_scale
 
     return {
         "address":       address,

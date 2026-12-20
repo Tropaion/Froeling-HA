@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -147,6 +147,17 @@ def _sensors_to_select_options(sensors: list[DiscoveredSensor]) -> tuple[list[Se
     return options, preselected
 
 
+def _format_number(value: float, digits: int) -> str:
+    """Format ``value`` the way the controller shows it: with ``digits`` decimals.
+
+    A value finer than that (22.5 with no decimals shown) keeps the decimals
+    it needs instead of being rounded away.
+    """
+    if round(value, digits) == value:
+        return f"{value:.{digits}f}"
+    return f"{value:g}"
+
+
 def _format_param_value(param: WritableParameter) -> str:
     """Format a parameter's current value with known labels where possible.
 
@@ -160,25 +171,47 @@ def _format_param_value(param: WritableParameter) -> str:
     if labels and int_val is not None and int_val in labels:
         return labels[int_val]
 
-    # No known label -- show numeric value
-    if param.value == int(param.value):
-        return str(int(param.value))
-    return f"{param.value:.1f}"
+    # No known label -- show the number with the controller's decimals
+    return _format_number(param.value, param.digits)
 
 
-def _params_to_select_options(params: list[WritableParameter]) -> list[SelectOptionDict]:
-    """Convert writable parameters to select options with readable labels."""
+def _duplicate_titles(titles: Collection[str]) -> set[str]:
+    """Return the titles that occur more than once in ``titles``.
+
+    A controller repeats its settings for every heating circuit, boiler and
+    buffer under the same title (13 times "Maximale Vorlauftemperatur" on a
+    P1 Pellet); those need their address to be told apart.
+    """
+    return {title for title, count in Counter(titles).items() if count > 1}
+
+
+def _params_to_select_options(
+    params: list[WritableParameter], duplicate_titles: Collection[str] | None = None
+) -> list[SelectOptionDict]:
+    """Convert writable parameters to select options with readable labels.
+
+    A label reads ``title = value unit  (min: x, max: y)``; a title in
+    ``duplicate_titles`` also gets its address (``[0x006E]``).  Pass the
+    duplicates of the *whole* parameter set when ``params`` is only a part of
+    it (basic or expert), so a title repeated across both parts is still
+    marked.  By default they are taken from ``params`` itself.
+    """
+    if duplicate_titles is None:
+        duplicate_titles = _duplicate_titles([p.title for p in params])
+
     options: list[SelectOptionDict] = []
     for param in params:
         addr_hex = f"0x{param.address:04X}"
         val_str = _format_param_value(param)
-        min_str = str(int(param.min_value)) if param.min_value == int(param.min_value) else f"{param.min_value:.1f}"
-        max_str = str(int(param.max_value)) if param.max_value == int(param.max_value) else f"{param.max_value:.1f}"
+        min_str = _format_number(param.min_value, param.digits)
+        max_str = _format_number(param.max_value, param.digits)
         unit = param.unit.strip() if param.unit else ""
         label = f"{param.title} = {val_str}"
         if unit:
             label += f" {unit}"
         label += f"  (min: {min_str}, max: {max_str})"
+        if param.title in duplicate_titles:
+            label += f"  [{addr_hex}]"
         options.append(SelectOptionDict(value=addr_hex, label=label))
     return options
 
@@ -489,7 +522,10 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
         basic_params = [p for p in self._writable_params if not _is_expert_param(p)]
         expert_count = sum(1 for p in self._writable_params if _is_expert_param(p))
 
-        options = _params_to_select_options(basic_params)
+        # Duplicates are counted over basic and expert parameters together.
+        options = _params_to_select_options(
+            basic_params, _duplicate_titles([p.title for p in self._writable_params])
+        )
         schema = vol.Schema({
             vol.Required(CONF_SELECTED_PARAMETERS, default=[]): SelectSelector(
                 SelectSelectorConfig(options=options, multiple=True, mode=SelectSelectorMode.LIST)
@@ -531,11 +567,14 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self._create_config_entry(selected_parameters=all_selected)
 
         expert_params = [p for p in self._writable_params if _is_expert_param(p)]
-        options = _params_to_select_options(expert_params)
+        options = _params_to_select_options(
+            expert_params, _duplicate_titles([p.title for p in self._writable_params])
+        )
 
+        # Hundreds of entries: a dropdown, which can be searched by typing.
         schema = vol.Schema({
             vol.Required("selected_expert_parameters", default=[]): SelectSelector(
-                SelectSelectorConfig(options=options, multiple=True, mode=SelectSelectorMode.LIST)
+                SelectSelectorConfig(options=options, multiple=True, mode=SelectSelectorMode.DROPDOWN)
             ),
         })
         return self.async_show_form(
@@ -644,58 +683,241 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
 # ---------------------------------------------------------------------------
 
 class FroelingOptionsFlow(OptionsFlow):
+    """Options: polling interval, sensor selection and writable parameters.
+
+    The flow opens with a menu and reads from the heater only what the chosen
+    entry needs.  A controller has hundreds of writable parameters; reading
+    them all (and every sensor) before showing one long form took the better
+    part of a minute, during which polls and writes had to wait.
+
+    Steps:
+      - ``general``: the polling interval.  Reads nothing.
+      - ``sensors``: the sensors that get entities, with their current values.
+      - ``parameters``: the basic writable settings (see known_params.py), as
+        a short tick list.  Only offered in write mode.
+      - ``expert_parameters``: all other writable settings, as a dropdown
+        that can be searched by typing.  Only offered in write mode.
+
+    The three lists are read behind a progress spinner.  Nothing in this flow
+    writes to the heater: it only changes which entities exist.
+    """
+
     def __init__(self, config_entry: ConfigEntry) -> None:
+        """Remember the entry; nothing is read before a menu entry is chosen."""
         self._config_entry = config_entry
+        # The read running behind the progress spinner, if any.
+        self._task: asyncio.Task[None] | None = None
+        # What the last read found, for the form that follows it.
+        self._sensor_options: list[SelectOptionDict] = []
+        self._param_options: list[SelectOptionDict] = []
+
+    # ------------------------------------------------------------------
+    # Menu
+    # ------------------------------------------------------------------
 
     async def async_step_init(self, user_input=None) -> ConfigFlowResult:
+        """Show the menu; the parameter lists only exist in write mode."""
+        menu_options = ["general", "sensors"]
+        if self._config_entry.data.get(CONF_WRITE_ENABLED, False):
+            menu_options += ["parameters", "expert_parameters"]
+        return self.async_show_menu(step_id="init", menu_options=menu_options)
+
+    # ------------------------------------------------------------------
+    # Polling interval
+    # ------------------------------------------------------------------
+
+    async def async_step_general(self, user_input=None) -> ConfigFlowResult:
+        """Change the polling interval."""
         if user_input is not None:
-            new_options = {CONF_SCAN_INTERVAL: user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)}
-            if CONF_SELECTED_SENSORS in user_input or CONF_SELECTED_PARAMETERS in user_input:
-                new_data = dict(self._config_entry.data)
-                if CONF_SELECTED_SENSORS in user_input:
-                    new_data[CONF_SELECTED_SENSORS] = user_input[CONF_SELECTED_SENSORS]
-                if CONF_SELECTED_PARAMETERS in user_input:
-                    new_data[CONF_SELECTED_PARAMETERS] = user_input[CONF_SELECTED_PARAMETERS]
-                self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-            return self.async_create_entry(title="", data=new_options)
+            return self.async_create_entry(title="", data={
+                **self._config_entry.options,
+                CONF_SCAN_INTERVAL: user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            })
 
         current_interval = self._config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-        current_sensors = self._config_entry.data.get(CONF_SELECTED_SENSORS, [])
-        current_params = self._config_entry.data.get(CONF_SELECTED_PARAMETERS, [])
-
-        sensor_options: list[SelectOptionDict] = []
-        param_options: list[SelectOptionDict] = []
-        try:
-            async with _entry_client(self._config_entry) as client:
-                # Prefer what setup cached: walking the controller's value and
-                # menu lists takes minutes on a P1 and, on a loaded entry,
-                # holds the shared connection (polls and writes wait).  The
-                # coordinator only polls cached specs anyway.
-                discovered = await _validate_and_discover(
-                    client, cached_specs(self._config_entry.data)
-                )
-                sensor_options, _ = _sensors_to_select_options(discovered)
-                if self._config_entry.data.get(CONF_WRITE_ENABLED, False):
-                    # All writable parameters found during setup, by title.
-                    titles = cached_parameter_titles(self._config_entry.data)
-                    if titles:
-                        writable = await client.read_parameters(titles)
-                    else:
-                        writable = await client.get_writable_parameters(
-                            await client.discover_menu()
-                        )
-                    param_options = _params_to_select_options(writable)
-        except Exception:
-            _LOGGER.warning("Options flow: could not discover sensors/parameters")
-
-        schema_dict: dict[vol.Marker, Any] = {
+        schema = vol.Schema({
             vol.Required(CONF_SCAN_INTERVAL, default=current_interval): vol.All(
                 vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)),
-        }
-        if sensor_options:
-            schema_dict[vol.Required(CONF_SELECTED_SENSORS, default=current_sensors)] = SelectSelector(
-                SelectSelectorConfig(options=sensor_options, multiple=True, mode=SelectSelectorMode.LIST))
-        if param_options:
-            schema_dict[vol.Required(CONF_SELECTED_PARAMETERS, default=current_params)] = SelectSelector(
-                SelectSelectorConfig(options=param_options, multiple=True, mode=SelectSelectorMode.LIST))
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema_dict))
+        })
+        return self.async_show_form(step_id="general", data_schema=schema)
+
+    # ------------------------------------------------------------------
+    # Reading from the heater behind a progress spinner
+    # ------------------------------------------------------------------
+
+    async def _async_read_step(
+        self, step_id: str, read: Callable[[], Coroutine[Any, Any, None]], next_step_id: str
+    ) -> ConfigFlowResult:
+        """Run ``read`` behind a spinner, then continue with ``next_step_id``.
+
+        Home Assistant calls the step again when the task is done.  A failed
+        read ends the flow with a message instead of showing an empty form.
+        """
+        if self._task is None:
+            self._task = self.hass.async_create_task(read())
+
+        if not self._task.done():
+            return self.async_show_progress(
+                step_id=step_id,
+                progress_action=step_id,
+                progress_task=self._task,
+            )
+
+        task, self._task = self._task, None
+        try:
+            await task
+        except Exception as exc:  # noqa: BLE001 - any failure ends the flow the same way
+            _LOGGER.warning("Options flow: could not read from the heater: %s", exc)
+            return self.async_show_progress_done(next_step_id="read_failed")
+        return self.async_show_progress_done(next_step_id=next_step_id)
+
+    async def async_step_read_failed(self, user_input=None) -> ConfigFlowResult:
+        """End the flow after a failed read."""
+        return self.async_abort(reason="cannot_read")
+
+    # ------------------------------------------------------------------
+    # Sensors
+    # ------------------------------------------------------------------
+
+    async def _read_sensors(self) -> None:
+        """Read every known sensor's current value for the selection list."""
+        async with _entry_client(self._config_entry) as client:
+            # Prefer what setup cached: walking the controller's value list
+            # takes minutes on a P1 and, on a loaded entry, holds the shared
+            # connection (polls and writes wait).  The coordinator only polls
+            # cached specs anyway.
+            discovered = await _validate_and_discover(
+                client, cached_specs(self._config_entry.data)
+            )
+        self._sensor_options, _ = _sensors_to_select_options(discovered)
+
+    async def async_step_sensors(self, user_input=None) -> ConfigFlowResult:
+        """Read the sensors, then show their selection."""
+        return await self._async_read_step("sensors", self._read_sensors, "select_sensors")
+
+    async def async_step_select_sensors(self, user_input=None) -> ConfigFlowResult:
+        """Choose the sensors that get entities."""
+        if user_input is not None:
+            self._save_selection(
+                CONF_SELECTED_SENSORS, self._sensor_options, user_input[CONF_SELECTED_SENSORS]
+            )
+            return self.async_create_entry(title="", data=dict(self._config_entry.options))
+
+        return self._selection_form(
+            "select_sensors", CONF_SELECTED_SENSORS, self._sensor_options,
+            SelectSelectorMode.DROPDOWN,
+        )
+
+    # ------------------------------------------------------------------
+    # Writable parameters
+    # ------------------------------------------------------------------
+
+    async def _read_parameters(self, expert: bool) -> None:
+        """Read the current values of the basic or the expert parameters."""
+        async with _entry_client(self._config_entry) as client:
+            # All writable parameters found during setup, by title.
+            titles = cached_parameter_titles(self._config_entry.data)
+            if titles:
+                from .known_params import is_basic_param
+
+                all_titles = list(titles.values())
+                wanted = {
+                    address: title for address, title in titles.items()
+                    if is_basic_param(address) != expert
+                }
+                writable = await client.read_parameters(wanted) if wanted else []
+            else:
+                # An entry from before the title cache: walk the menu.
+                found = await client.get_writable_parameters(await client.discover_menu())
+                all_titles = [p.title for p in found]
+                writable = [p for p in found if _is_expert_param(p) == expert]
+        # A title repeated anywhere in the whole set gets its address.
+        self._param_options = _params_to_select_options(writable, _duplicate_titles(all_titles))
+
+    async def _read_basic_parameters(self) -> None:
+        """Read the basic parameters (bound for use as a progress task)."""
+        await self._read_parameters(expert=False)
+
+    async def _read_expert_parameters(self) -> None:
+        """Read the expert parameters (bound for use as a progress task)."""
+        await self._read_parameters(expert=True)
+
+    async def async_step_parameters(self, user_input=None) -> ConfigFlowResult:
+        """Read the basic parameters, then show their selection."""
+        return await self._async_read_step(
+            "parameters", self._read_basic_parameters, "select_parameters"
+        )
+
+    async def async_step_expert_parameters(self, user_input=None) -> ConfigFlowResult:
+        """Read the expert parameters, then show their selection."""
+        return await self._async_read_step(
+            "expert_parameters", self._read_expert_parameters, "select_expert_parameters"
+        )
+
+    async def async_step_select_parameters(self, user_input=None) -> ConfigFlowResult:
+        """Choose the basic parameters that get entities (a short tick list)."""
+        if user_input is not None:
+            self._save_selection(
+                CONF_SELECTED_PARAMETERS, self._param_options, user_input[CONF_SELECTED_PARAMETERS]
+            )
+            return self.async_create_entry(title="", data=dict(self._config_entry.options))
+
+        return self._selection_form(
+            "select_parameters", CONF_SELECTED_PARAMETERS, self._param_options,
+            SelectSelectorMode.LIST,
+        )
+
+    async def async_step_select_expert_parameters(self, user_input=None) -> ConfigFlowResult:
+        """Choose the expert parameters that get entities (searchable dropdown)."""
+        if user_input is not None:
+            self._save_selection(
+                CONF_SELECTED_PARAMETERS, self._param_options, user_input[CONF_SELECTED_PARAMETERS]
+            )
+            return self.async_create_entry(title="", data=dict(self._config_entry.options))
+
+        return self._selection_form(
+            "select_expert_parameters", CONF_SELECTED_PARAMETERS, self._param_options,
+            SelectSelectorMode.DROPDOWN,
+        )
+
+    # ------------------------------------------------------------------
+    # Shared by the three selection forms
+    # ------------------------------------------------------------------
+
+    def _selection_form(
+        self,
+        step_id: str,
+        key: str,
+        options: list[SelectOptionDict],
+        mode: SelectSelectorMode,
+    ) -> ConfigFlowResult:
+        """Show a multi-select of ``options`` with the entry's selection ticked."""
+        offered = {option["value"] for option in options}
+        # Only what this form offers can be preselected; the rest of the
+        # selection is kept by _save_selection.
+        current = [value for value in self._config_entry.data.get(key, []) if value in offered]
+        schema = vol.Schema({
+            vol.Required(key, default=current): SelectSelector(
+                SelectSelectorConfig(options=options, multiple=True, mode=mode)
+            ),
+        })
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=schema,
+            description_placeholders={"count": str(len(options))},
+        )
+
+    def _save_selection(
+        self, key: str, options: list[SelectOptionDict], selected: list[str]
+    ) -> None:
+        """Store ``selected`` under ``key``, keeping what the form did not offer.
+
+        The basic and the expert form each show a part of the writable
+        parameters, and a value that could not be read is in neither.  Those
+        stay selected; only the offered ones are replaced.  The entry reloads
+        itself when its data changes.
+        """
+        offered = {option["value"] for option in options}
+        kept = [value for value in self._config_entry.data.get(key, []) if value not in offered]
+        new_data = {**self._config_entry.data, key: kept + list(selected)}
+        self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)

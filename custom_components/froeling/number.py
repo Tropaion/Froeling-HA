@@ -157,10 +157,11 @@ class FroelingNumberEntity(FroelingEntity, NumberEntity):
         self._attr_native_min_value = param.min_value
         self._attr_native_max_value = param.max_value
 
-        # Step size derived from the scale factor:
-        #   factor=10 → step=0.1 (one decimal place)
-        #   factor=1  → step=1.0 (whole numbers only)
-        self._attr_native_step = 1.0 / param.factor if param.factor > 1 else 1.0
+        # Step size from the decimals the controller shows, as on its own
+        # display:  digits=0 → 1,  digits=1 → 0.1,  digits=2 → 0.01.
+        # The scale factor is no measure for it: it is 2 for whole degrees
+        # stored as half degrees, 60 for minutes stored as seconds, or 256.
+        self._attr_native_step = 10.0 ** -param.digits
 
         # Remember the factor for encode/decode during set operations
         self._factor = param.factor

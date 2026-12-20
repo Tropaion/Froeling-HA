@@ -513,7 +513,7 @@ class TestParseIoResponse:
 # ===========================================================================
 
 class TestParseParameterResponse:
-    """Verify parse_parameter_response correctly unpacks the 16-byte structure."""
+    """Verify parse_parameter_response correctly unpacks the 18-byte structure."""
 
     def _make_param_payload(
         self,
@@ -528,7 +528,7 @@ class TestParseParameterResponse:
     ) -> bytes:
         """Build a minimal GET_PARAMETER response payload.
 
-        Layout: [ub1][addr:2][unit:1][digits:1][ub2:1][factor:1][value:2s]
+        Layout: [ub1][addr:2][unit:1][digits:1][factor:2][value:2s]
                 [min:2s][max:2s][default:2s][uw1:2][ub3:1]
         """
         return (
@@ -536,8 +536,7 @@ class TestParseParameterResponse:
             + struct.pack(">H", addr)        # address (2 bytes)
             + unit_byte                      # unit (1 byte)
             + bytes([digits])               # digits
-            + b"\x00"                        # ub2 (unknown, ignored)
-            + bytes([factor])               # factor (1 byte)
+            + struct.pack(">H", factor)      # factor (2 bytes)
             + struct.pack(">h", value)       # current value (signed 16-bit)
             + struct.pack(">h", min_v)       # min value
             + struct.pack(">h", max_v)       # max value
@@ -559,7 +558,83 @@ class TestParseParameterResponse:
         result = parse_parameter_response(payload)
         assert result["value"] == pytest.approx(75.0)
 
-    def test_min_max_default_divided_by_factor(self) -> None:
+    def test_limits_not_divided_by_factor(self) -> None:
+        """Min, max and default arrive in display units, whatever the factor.
+
+        A room setpoint in half degrees (factor 2) with no decimals shown:
+        raw 44 is 22 °C, and its limits 10 / 30 / 20 are already °C.  Dividing
+        them by the factor gave a maximum (15) below the value itself.
+        """
+        payload = self._make_param_payload(0x004C, b"\xB0", 0, 2, 44, 10, 30, 20)
+        result = parse_parameter_response(payload)
+        assert result["value"]         == pytest.approx(22.0)
+        assert result["min_value"]     == pytest.approx(10.0)
+        assert result["max_value"]     == pytest.approx(30.0)
+        assert result["default_value"] == pytest.approx(20.0)
+
+    def test_factor_is_16_bit(self) -> None:
+        """The factor is a 16-bit word: 0x0100 is 256, not "unknown byte + 0"."""
+        payload = self._make_param_payload(0x0302, b" ", 2, 256, 256, 1, 9999, 100)
+        result = parse_parameter_response(payload)
+        assert result["factor"] == 256
+        assert result["value"]         == pytest.approx(1.0)
+        assert result["min_value"]     == pytest.approx(0.01)
+        assert result["max_value"]     == pytest.approx(99.99)
+        assert result["default_value"] == pytest.approx(1.0)
+
+    def test_value_rounded_to_displayed_digits(self) -> None:
+        """A value finer than its decimals is rounded as the controller shows it."""
+        # raw 38 / 256 = 0.1484375, shown with two decimals as 0.15
+        payload = self._make_param_payload(0x0023, b" ", 2, 256, 38, 0, 9999, 15)
+        result = parse_parameter_response(payload)
+        assert result["value"] == 0.15
+
+    def test_value_without_decimals_is_not_rounded(self) -> None:
+        """With no decimals shown, a half step of the factor is kept as it is."""
+        payload = self._make_param_payload(0x004C, b"\xB0", 0, 2, 45, 10, 30, 20)
+        result = parse_parameter_response(payload)
+        assert result["value"] == pytest.approx(22.5)
+
+    # GET_PARAMETER replies captured from a real P1 Pellet (CRC stripped),
+    # each with the value, minimum, maximum and default it stands for.  With
+    # this decoding the value lies inside its limits for 371 of that
+    # controller's 372 parameters (the last is a sensor input set to "none").
+    @pytest.mark.parametrize(
+        ("frame", "value", "low", "high", "default"),
+        [
+            # room setpoint: factor 2, no decimals
+            ("00004cb0000002002c000a001e0014000000", 22.0, 10.0, 30.0, 20.0),
+            # maximum flow temperature: factor 2
+            ("00006eb000000200960014006e004b000000", 75.0, 20.0, 110.0, 75.0),
+            # ignition time in minutes: factor 60 (stored in seconds)
+            ("0000326d00003c0258000001f4000f000000", 10.0, 0.0, 500.0, 15.0),
+            # percentage with factor 207
+            ("000040250000cf1c4d000000640023000000", 35.0, 0.0, 100.0, 35.0),
+            # percentage with factor 10 and no decimals
+            ("0002c32500000a0226000000640046000000", 55.0, 0.0, 100.0, 70.0),
+            # one decimal, factor 10
+            ("00001e2501000a00c3006400d200c302ffff", 19.5, 10.0, 21.0, 19.5),
+            # one decimal, factor 14, negative minimum
+            ("0003132001000e0000ffe200500000000000", 0.0, -3.0, 8.0, 0.0),
+            # two decimals, factor 100
+            ("000022200200640096000003e80096000000", 1.5, 0.0, 10.0, 1.5),
+            # two decimals, factor 256
+            ("0000232002010000260000270f000f000000", 0.15, 0.0, 99.99, 0.15),
+            ("0001fc2002010000b30001270f0046000000", 0.7, 0.01, 99.99, 0.7),
+        ],
+    )
+    def test_real_controller_frames(
+        self, frame: str, value: float, low: float, high: float, default: float
+    ) -> None:
+        """Replies of a real controller decode to values inside their limits."""
+        result = parse_parameter_response(bytes.fromhex(frame))
+        assert result["value"]         == pytest.approx(value)
+        assert result["min_value"]     == pytest.approx(low)
+        assert result["max_value"]     == pytest.approx(high)
+        assert result["default_value"] == pytest.approx(default)
+        assert result["min_value"] <= result["value"] <= result["max_value"]
+
+    def test_limits_scaled_by_digits(self) -> None:
         """min/max/default values are also divided by factor."""
         payload = self._make_param_payload(0x0100, b"C", 1, 10, 750, 400, 900, 700)
         result = parse_parameter_response(payload)

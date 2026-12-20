@@ -78,16 +78,20 @@ def fast_client(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _entry_for(
-    heater: FakeHeater, write: bool = False, cached_specs: bool = True
+    heater: FakeHeater,
+    write: bool = False,
+    cached_specs: bool = True,
+    selected: list[str] | None = None,
 ) -> MockConfigEntry:
     """A config entry for the fake heater, with cached sensor specs.
 
-    With ``write=True`` it also enables write mode for the fake's two
-    parameters (a numeric setpoint and a 0-3 choice).  With
+    With ``write=True`` it also enables write mode for all parameters in the
+    fake's menu (by default a numeric setpoint and a 0-3 choice); ``selected``
+    narrows the parameters that get entities to those addresses.  With
     ``cached_specs=False`` it looks like an entry from before the spec cache,
     so setup and the options flow have to walk the sensor list.
     """
-    params = {"0x0100": "Kesselsolltemperatur", "0x0101": "Betriebsart"} if write else {}
+    params = {f"0x{a:04X}": title for a, title in heater.menu.items()} if write else {}
     return MockConfigEntry(
         domain=DOMAIN,
         unique_id=f"127.0.0.1:{heater.port}",
@@ -99,7 +103,7 @@ def _entry_for(
             CONF_PORT: heater.port,
             CONF_SELECTED_SENSORS: [f"0x{a:04X}" for a in ADDRESSES],
             CONF_WRITE_ENABLED: write,
-            CONF_SELECTED_PARAMETERS: list(params),
+            CONF_SELECTED_PARAMETERS: list(params) if selected is None else selected,
             CONF_PARAMETER_TITLES: params,
             CONF_SENSOR_SPECS: [
                 {"address": a, "factor": 1, "unit": "°C",
@@ -149,6 +153,50 @@ def _schema_keys(result) -> set[str]:
     return {str(key) for key in result["data_schema"].schema}
 
 
+def _selector(result, field: str):
+    """The selector behind ``field`` in a flow result's form."""
+    return next(sel for key, sel in result["data_schema"].schema.items() if str(key) == field)
+
+
+def _labels(result, field: str) -> dict[str, str]:
+    """Option value -> label of the multi-select ``field`` in a form."""
+    return {o["value"]: o["label"] for o in _selector(result, field).config["options"]}
+
+
+async def _open_options(hass: HomeAssistant, entry: MockConfigEntry, step: str):
+    """Open the options menu, pick ``step`` and wait for what follows its spinner."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.MENU
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": step}
+    )
+    while result["type"] in (FlowResultType.SHOW_PROGRESS, FlowResultType.SHOW_PROGRESS_DONE):
+        await hass.async_block_till_done()
+        result = await hass.config_entries.options.async_configure(result["flow_id"])
+    return result
+
+
+def _add_heating_parameters(heater: FakeHeater) -> None:
+    """Give the fake a real controller's mix of basic and expert parameters.
+
+    0x004C (room setpoint) and 0x006E are basic settings, 0x007C is the same
+    title for another heating circuit (an expert setting), and the fake's own
+    0x0100 / 0x0101 are expert settings too.  Raw values and limits are the
+    ones a real P1 Pellet reports: half degrees (factor 2), no decimals.
+    """
+    heater.menu.update({
+        0x004C: "Gewünschte Raumtemperatur während des Heizbetriebs",
+        0x006E: "Maximale Vorlauftemperatur",
+        0x007C: "Maximale Vorlauftemperatur",
+    })
+    heater.params.update({0x004C: 44, 0x006E: 150, 0x007C: 150})
+    heater.param_meta.update({
+        0x004C: (0, 2, 10, 30),
+        0x006E: (0, 2, 20, 110),
+        0x007C: (0, 2, 20, 110),
+    })
+
+
 def _assert_values_current(entry: MockConfigEntry, heater: FakeHeater) -> None:
     """The coordinator's data holds every sensor's value from the latest poll."""
     data = entry.runtime_data.data
@@ -184,7 +232,7 @@ async def test_options_flow_borrows_live_connection(
     hass: HomeAssistant, heater: FakeHeater, loaded_entry: MockConfigEntry
 ) -> None:
     """Options-flow discovery runs over the coordinator's connection."""
-    result = await hass.config_entries.options.async_init(loaded_entry.entry_id)
+    result = await _open_options(hass, loaded_entry, "sensors")
 
     assert result["type"] is FlowResultType.FORM
     assert CONF_SELECTED_SENSORS in _schema_keys(result)   # discovery succeeded
@@ -199,9 +247,11 @@ async def test_options_flow_uses_cached_specs_and_titles(
     entry = await setup_entry(write=True)
     heater.requests.clear()
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    sensors = await _open_options(hass, entry, "sensors")
+    params = await _open_options(hass, entry, "expert_parameters")
 
-    assert {CONF_SELECTED_SENSORS, CONF_SELECTED_PARAMETERS} <= _schema_keys(result)
+    assert CONF_SELECTED_SENSORS in _schema_keys(sensors)
+    assert CONF_SELECTED_PARAMETERS in _schema_keys(params)
     assert Command.GET_VALUE_LIST_FIRST not in heater.requests
     assert Command.GET_MENU_LIST_FIRST not in heater.requests
 
@@ -213,9 +263,7 @@ async def test_options_flow_discovery_is_not_interleaved_with_polls(
     entry = await setup_entry(cached_specs=False)
     heater.latency = 0.01
     heater.requests.clear()
-    options_task = hass.async_create_task(
-        hass.config_entries.options.async_init(entry.entry_id)
-    )
+    options_task = hass.async_create_task(_open_options(hass, entry, "sensors"))
     await heater.wait_for_request(Command.GET_VALUE_LIST_FIRST)
     poll_task = hass.async_create_task(entry.runtime_data.async_refresh())
     await options_task
@@ -236,7 +284,7 @@ async def test_options_flow_without_loaded_entry_uses_own_connection(
     entry = _entry_for(heater)
     entry.add_to_hass(hass)
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _open_options(hass, entry, "sensors")
 
     assert result["type"] is FlowResultType.FORM
     assert CONF_SELECTED_SENSORS in _schema_keys(result)
@@ -303,7 +351,7 @@ async def test_options_flow_reconnects_lost_session(
     """Borrowing the client after the bridge dropped the session reconnects it once."""
     await heater.close_fin()
 
-    result = await hass.config_entries.options.async_init(loaded_entry.entry_id)
+    result = await _open_options(hass, loaded_entry, "sensors")
 
     assert CONF_SELECTED_SENSORS in _schema_keys(result)
     assert heater.connections == 2
@@ -316,16 +364,174 @@ async def test_options_flow_reconnects_lost_session(
 async def test_options_flow_during_setup_does_not_connect(
     hass: HomeAssistant, heater: FakeHeater, state: ConfigEntryState
 ) -> None:
-    """While setup owns (or is about to retry) the connection, do not open another."""
+    """While setup owns (or is about to retry) the connection, do not open another.
+
+    The list cannot be read then; the flow says so instead of showing an
+    empty form.
+    """
     entry = _entry_for(heater)
     entry.add_to_hass(hass)
     entry.mock_state(hass, state)
 
+    result = await _open_options(hass, entry, "sensors")
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "cannot_read"
+    assert heater.connections == 0
+
+
+# ---------------------------------------------------------------------------
+# The options menu and its lists
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("write", "expected"),
+    [
+        (False, ["general", "sensors"]),
+        (True, ["general", "sensors", "parameters", "expert_parameters"]),
+    ],
+)
+async def test_options_menu_offers_parameters_only_in_write_mode(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry, write: bool, expected: list[str]
+) -> None:
+    """Options open with a menu; opening it reads nothing from the heater."""
+    entry = await setup_entry(write=write)
+    heater.requests.clear()
+
     result = await hass.config_entries.options.async_init(entry.entry_id)
 
-    assert result["type"] is FlowResultType.FORM
-    assert CONF_SELECTED_SENSORS not in _schema_keys(result)
-    assert heater.connections == 0
+    assert result["type"] is FlowResultType.MENU
+    assert list(result["menu_options"]) == expected
+    assert heater.requests == []
+
+
+async def test_options_general_changes_only_the_interval(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """The interval form reads nothing and leaves the selections alone."""
+    entry = await setup_entry(write=True)
+    data_before = dict(entry.data)
+    heater.requests.clear()
+
+    result = await _open_options(hass, entry, "general")
+    assert _schema_keys(result) == {"scan_interval"}
+    assert heater.requests == []
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"scan_interval": 120}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {"scan_interval": 120}
+    assert dict(entry.data) == data_before
+
+
+async def test_options_split_basic_and_expert_parameters(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """Basic settings are a short tick list, expert settings a searchable one.
+
+    A title that occurs more than once carries its address in both lists,
+    and each list reads only its own parameters from the heater.
+    """
+    _add_heating_parameters(heater)
+    entry = await setup_entry(write=True, selected=[])
+
+    heater.requests.clear()
+    basic = await _open_options(hass, entry, "parameters")
+    basic_reads = heater.requests.count(Command.GET_PARAMETER)
+    heater.requests.clear()
+    expert = await _open_options(hass, entry, "expert_parameters")
+    expert_reads = heater.requests.count(Command.GET_PARAMETER)
+
+    assert _labels(basic, CONF_SELECTED_PARAMETERS) == {
+        "0x004C": "Gewünschte Raumtemperatur während des Heizbetriebs = 22 °C  (min: 10, max: 30)",
+        "0x006E": "Maximale Vorlauftemperatur = 75 °C  (min: 20, max: 110)  [0x006E]",
+    }
+    assert _selector(basic, CONF_SELECTED_PARAMETERS).config["mode"] == "list"
+    assert _labels(expert, CONF_SELECTED_PARAMETERS) == {
+        "0x007C": "Maximale Vorlauftemperatur = 75 °C  (min: 20, max: 110)  [0x007C]",
+        "0x0100": "Kesselsolltemperatur = 65.0 °C  (min: 0.0, max: 90.0)",
+        "0x0101": "Betriebsart = 1 °C  (min: 0, max: 3)",
+    }
+    assert _selector(expert, CONF_SELECTED_PARAMETERS).config["mode"] == "dropdown"
+    assert (basic_reads, expert_reads) == (2, 3)
+
+
+async def test_options_saving_one_parameter_list_keeps_the_other(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """Each list changes only its own part of the selection, and never the heater."""
+    _add_heating_parameters(heater)
+    entry = await setup_entry(write=True, selected=["0x006E", "0x0100"])
+    heater.requests.clear()
+
+    basic = await _open_options(hass, entry, "parameters")
+    assert basic["data_schema"]({}) == {CONF_SELECTED_PARAMETERS: ["0x006E"]}
+    await hass.config_entries.options.async_configure(
+        basic["flow_id"], {CONF_SELECTED_PARAMETERS: ["0x004C"]}
+    )
+    await hass.async_block_till_done()
+    assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x0100", "0x004C"]
+
+    expert = await _open_options(hass, entry, "expert_parameters")
+    assert expert["data_schema"]({}) == {CONF_SELECTED_PARAMETERS: ["0x0100"]}
+    await hass.config_entries.options.async_configure(
+        expert["flow_id"], {CONF_SELECTED_PARAMETERS: []}
+    )
+    await hass.async_block_till_done()
+    assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x004C"]
+
+    assert Command.SET_PARAMETER not in heater.requests
+    # The entry reloaded with the new selection.  (The entities of deselected
+    # parameters stay behind in the registry, unavailable, as before.)
+    (number,) = [s for s in hass.states.async_all("number") if s.state != "unavailable"]
+    assert number.attributes["friendly_name"].endswith(
+        "Gewünschte Raumtemperatur während des Heizbetriebs"
+    )
+
+
+async def test_options_sensors_are_searchable_and_saved(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """The sensor list is a searchable multi-select; saving it keeps the rest."""
+    entry = await setup_entry(write=True)
+
+    result = await _open_options(hass, entry, "sensors")
+    assert _selector(result, CONF_SELECTED_SENSORS).config["mode"] == "dropdown"
+    assert set(_labels(result, CONF_SELECTED_SENSORS)) == {"0x0001", "0x0002", "0x0003"}
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SELECTED_SENSORS: ["0x0002"]}
+    )
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_SELECTED_SENSORS] == ["0x0002"]
+    assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x0100", "0x0101"]
+
+
+async def test_number_takes_limits_and_step_from_the_heater(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """A setpoint in half degrees is a number with the controller's own limits.
+
+    Its limits arrive in °C; dividing them by the factor (the old behaviour)
+    made it a choice of 5-15 below its own value of 22.
+    """
+    _add_heating_parameters(heater)
+    await setup_entry(write=True, selected=["0x004C"])
+
+    (number,) = hass.states.async_all("number")
+    assert hass.states.async_all("select") == []
+    assert float(number.state) == 22.0
+    assert (number.attributes["min"], number.attributes["max"], number.attributes["step"]) == (
+        10.0, 30.0, 1.0,
+    )
+
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": number.entity_id, "value": 21},
+        blocking=True,
+    )
+    assert heater.params[0x004C] == 42
 
 
 async def test_failed_setup_closes_its_connection(

@@ -100,8 +100,9 @@ class FakeHeater:
         # Writable parameters: address -> raw value.
         self.params: dict[int, int] = {0x0100: 650, 0x0101: 1}
         # Their GET_PARAMETER metadata: address -> (digits, factor, raw min,
-        # raw max).  0x0100 is a 0.0-90.0 setpoint (a number entity in HA),
-        # 0x0101 a 0-3 choice (a select entity).
+        # raw max).  The factor scales the value, the digits the limits (see
+        # parse_parameter_response).  0x0100 is a 0.0-90.0 setpoint (a number
+        # entity in HA), 0x0101 a 0-3 choice (a select entity).
         self.param_meta: dict[int, tuple[int, int, int, int]] = {
             0x0100: (1, 10, 0, 900),
             0x0101: (0, 1, 0, 3),
@@ -229,7 +230,7 @@ class FakeHeater:
             raw = self.params.get(address, 0)
             digits, factor, low, high = self.param_meta.get(address, (1, 10, 0, 900))
             payload = (b"\x00" + struct.pack(">H", address) + b"\xB0"
-                       + bytes([digits, 0, factor]) + struct.pack(">hhhh", raw, low, high, low)
+                       + struct.pack(">BH", digits, factor) + struct.pack(">hhhh", raw, low, high, low)
                        + b"\x00\x00\x00")
             return [(cmd, payload)]
         if cmd == Command.SET_PARAMETER:

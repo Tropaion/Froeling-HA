@@ -225,8 +225,10 @@ class ConfigParameter:
         Number of decimal digits to display (0 = integer, 1 = one decimal, …).
     factor : int
         Scale divisor used to convert the raw integer representation to ``value``.
+        It applies to the value only (see ``parse_parameter_response``).
     min_value : float
-        Minimum allowed value (inclusive lower bound for SET_PARAMETER).
+        Minimum allowed value (inclusive lower bound for SET_PARAMETER), in
+        the same display unit as ``value``.
     max_value : float
         Maximum allowed value (inclusive upper bound for SET_PARAMETER).
     default_value : float
@@ -321,9 +323,11 @@ class WritableParameter:
     digits : int
         Number of decimal places to display on the controller LCD.
     factor : int
-        Scale divisor; raw integer values on the wire are divided by this.
+        Scale divisor of the value: its raw integer on the wire is divided by
+        this.  The limits are not (see ``parse_parameter_response``).
     min_value : float
-        Minimum allowed value (inclusive lower bound for SET_PARAMETER).
+        Minimum allowed value (inclusive lower bound for SET_PARAMETER), in
+        the same display unit as ``value``.
     max_value : float
         Maximum allowed value (inclusive upper bound for SET_PARAMETER).
     default_value : float

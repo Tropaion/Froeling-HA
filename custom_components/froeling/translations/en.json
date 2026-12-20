@@ -97,13 +97,49 @@
     "step": {
       "init": {
         "title": "Fröling Heater Options",
-        "description": "Adjust polling interval and sensor selection.",
+        "description": "Choose what to change. The lists are read from the heater when you open them.",
+        "menu_options": {
+          "general": "Polling interval",
+          "sensors": "Sensors",
+          "parameters": "Writable parameters: basic settings",
+          "expert_parameters": "Writable parameters: expert settings"
+        }
+      },
+      "general": {
+        "title": "Polling interval",
         "data": {
-          "scan_interval": "Polling interval (seconds)",
-          "selected_sensors": "Sensors",
-          "selected_parameters": "Writable Parameters"
+          "scan_interval": "Polling interval (seconds)"
+        }
+      },
+      "select_sensors": {
+        "title": "Sensors",
+        "description": "{count} sensors with their current values. Type in the field to search; a title that occurs more than once carries its address.",
+        "data": {
+          "selected_sensors": "Sensors"
+        }
+      },
+      "select_parameters": {
+        "title": "Writable parameters: basic settings",
+        "description": "{count} basic settings with their current value and limits. A ticked parameter gets an entity that can change it on the heater. Expert settings have their own menu entry.",
+        "data": {
+          "selected_parameters": "Basic settings"
+        }
+      },
+      "select_expert_parameters": {
+        "title": "Writable parameters: expert settings",
+        "description": "{count} internal heater settings with their current value and limits. Type in the field to search; a title that occurs more than once carries its address. Change these only if you know what they do.",
+        "data": {
+          "selected_parameters": "Expert settings"
         }
       }
+    },
+    "progress": {
+      "sensors": "Reading the current sensor values from the heater...",
+      "parameters": "Reading the basic settings from the heater...",
+      "expert_parameters": "Reading all expert settings from the heater. This can take up to a minute..."
+    },
+    "abort": {
+      "cannot_read": "The heater could not be read. Check the connection, or wait a moment if the integration is just starting, and try again."
     }
   },
   "entity": {

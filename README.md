@@ -156,8 +156,10 @@ The integration guides you through setup with progress indicators:
 
 | Setting | Where | Description |
 |---------|-------|-------------|
-| Polling interval | Configure button | 10 - 600 seconds (default: 60) |
-| Sensor re-selection | Configure button | Re-discover and change selection |
+| Polling interval | Configure button → Polling interval | 10 - 600 seconds (default: 60) |
+| Sensor selection | Configure button → Sensors | Searchable list with current values |
+| Basic writable parameters | Configure button → Writable parameters: basic settings | Short tick list (write mode only) |
+| Expert writable parameters | Configure button → Writable parameters: expert settings | Searchable list of all other settings (write mode only) |
 | Connection settings | Reconfigure | Change host/port without removing |
 | Debug logging | Enable debug logging | Downloads detailed protocol log |
 
@@ -248,7 +250,9 @@ This integration reimplements the proprietary binary protocol used by Fröling L
 <details>
 <summary><b>Write mode: parameter not found</b></summary>
 
-- The parameter may be in the Expert section (click "Configure expert parameters")
+- The parameter may be in the Expert section: "Configure expert parameters" during setup, or
+  Configure → "Writable parameters: expert settings" afterwards. Type part of its name to search.
+- A title that occurs more than once (one per heating circuit, boiler, ...) carries its address, e.g. `[0x006E]`
 - Some parameters only exist on certain heater models
 - Check the debug log for "Menu tree types found" to see all available types
 

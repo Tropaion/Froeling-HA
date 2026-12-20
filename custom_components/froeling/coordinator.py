@@ -195,9 +195,13 @@ class FroelingCoordinator(DataUpdateCoordinator[FroelingData]):
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
 
+        # The config entry is passed explicitly: Home Assistant otherwise
+        # guesses it from the context the coordinator happens to be created
+        # in, which is deprecated and fails outside an entry's setup.
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=DOMAIN,
             update_interval=timedelta(seconds=scan_interval),
             always_update=False,
