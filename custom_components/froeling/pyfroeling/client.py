@@ -113,13 +113,13 @@ _log = logging.getLogger(__name__)
 
 # Maximum number of pages to read from paginated commands.
 # Prevents an infinite loop if the controller misbehaves.
-# Bug 2 fix: raised from 500 to 1000 because the P1 sends many duplicate
-# address entries in its value list (e.g. "Außentemperatur" at 0x0004 can
-# appear 5+ times).  The deduplication logic skips these, so we need more
-# page budget than there are unique sensors.  1000 pages is sufficient for
-# the ~120 unique sensors on a P1 even with heavy duplication, while still
-# providing a safety cap against infinite loops from misbehaving firmware.
-_MAX_PAGES: int = 1000
+# The lists end by themselves (a page with more=0), so this is only a cap
+# against a controller that never sends that page.  It has to stay well
+# above the longest real list: the menu list of a P1 Pellet has more than
+# 1000 entries (every heating circuit, boiler and buffer repeats its menu),
+# and a walk cut short there lost the parameters and menu names behind
+# that point.
+_MAX_PAGES: int = 10_000
 
 # How long the line must stay silent before a re-synchronisation drain stops.
 # TCP-to-serial bridges forward UART data in packets, so this is well above

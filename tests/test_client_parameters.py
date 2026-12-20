@@ -95,3 +95,20 @@ async def test_parameter_listed_in_two_menus_is_read_once(
 
     assert sorted(p.address for p in params) == [0x0100, 0x0101]
     assert heater.requests.count(Command.GET_PARAMETER) == 2
+
+
+async def test_menu_longer_than_a_thousand_entries_is_read_to_its_end(
+    heater: FakeHeater, client: FroelingClient
+) -> None:
+    """A real P1 Pellet lists more than 1000 menu entries.
+
+    The walk used to stop at 1000 with a warning: the parameters behind
+    that point were missing, and so were the menus that name the heating
+    circuits listed there.
+    """
+    heater.menu = {0x1000 + i: f"Parameter {i}" for i in range(1500)}
+
+    items = await client.discover_menu()
+
+    assert len(items) == 1500
+    assert items[-1].title == "Parameter 1499"
