@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-import pytest_asyncio
 
 from custom_components.froeling.pyfroeling import (
     FroelingClient,
@@ -35,14 +34,10 @@ from custom_components.froeling.pyfroeling.connection import ConnectionError as 
 from custom_components.froeling.pyfroeling.const import Command
 from custom_components.froeling.pyfroeling.protocol import build_frame
 
-from .fake_heater import FakeHeater, expected_value
+from .fake_heater import RESYNC_QUIET, TIMEOUT, FakeHeater, expected_value
 
 # The CHECK echo frame; its payload read as a GET_VALUE is 0x5465 ("Te").
 CHECK_ECHO = build_frame(*build_check_request())
-
-# Short timeouts keep the suite fast; the production defaults are larger.
-TIMEOUT = 0.3
-RESYNC_QUIET = 0.05
 
 # 0x0011 forces escaping in the request payload (0x11 -> FE 12).
 ADDRESSES = [0x0001, 0x0002, 0x0003, 0x0011, 0x0005]
@@ -55,17 +50,6 @@ SPECS = [
 # ---------------------------------------------------------------------------
 # Fixtures and helpers
 # ---------------------------------------------------------------------------
-
-@pytest_asyncio.fixture
-async def client(heater):
-    """A connected client talking to the fake heater."""
-    c = FroelingClient(
-        host="127.0.0.1", port=heater.port, timeout=TIMEOUT, resync_quiet=RESYNC_QUIET,
-    )
-    await c.connect()
-    yield c
-    await c.disconnect()
-
 
 async def poll(client: FroelingClient):
     """Mirror FroelingCoordinator._async_update_data (read-only mode)."""

@@ -160,8 +160,11 @@ The integration guides you through setup with progress indicators:
 | Sensor selection | Configure button → Sensors | Searchable list with current values |
 | Basic writable parameters | Configure button → Writable parameters: basic settings | Short tick list (write mode only) |
 | Expert writable parameters | Configure button → Writable parameters: expert settings | Searchable list of all other settings (write mode only) |
+| Parameter list | Configure button → Writable parameters: read the list again | Walks the heater's menu again (a few minutes, read-only). Needed once after updating from 1.2.0 or older: it adds the menu of repeated titles and the parameters that share their address with a sensor, which older versions did not find |
 | Connection settings | Reconfigure | Change host/port without removing |
 | Debug logging | Enable debug logging | Downloads detailed protocol log |
+
+A sensor or parameter you deselect loses its entity; nothing stays behind as "unavailable".
 
 ---
 
@@ -252,7 +255,9 @@ This integration reimplements the proprietary binary protocol used by Fröling L
 
 - The parameter may be in the Expert section: "Configure expert parameters" during setup, or
   Configure → "Writable parameters: expert settings" afterwards. Type part of its name to search.
-- A title that occurs more than once (one per heating circuit, boiler, ...) carries its address, e.g. `[0x006E]`
+- A title that occurs more than once (one per heating circuit, boiler, ...) carries the menu it sits in on the
+  heater, e.g. `[Heizen › Heizkreis 2]`. An entry set up with 1.2.0 or older shows the address instead
+  (`[0x006E]`) until you run Configure → "Writable parameters: read the list again"
 - Some parameters only exist on certain heater models
 - Check the debug log for "Menu tree types found" to see all available types
 

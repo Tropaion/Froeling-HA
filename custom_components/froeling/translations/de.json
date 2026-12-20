@@ -102,7 +102,8 @@
           "general": "Abfrageintervall",
           "sensors": "Sensoren",
           "parameters": "Schreibbare Parameter: Grundeinstellungen",
-          "expert_parameters": "Schreibbare Parameter: Experten-Einstellungen"
+          "expert_parameters": "Schreibbare Parameter: Experten-Einstellungen",
+          "rescan_parameters": "Schreibbare Parameter: Liste neu einlesen"
         }
       },
       "general": {
@@ -120,14 +121,14 @@
       },
       "select_parameters": {
         "title": "Schreibbare Parameter: Grundeinstellungen",
-        "description": "{count} Grundeinstellungen mit aktuellem Wert und Grenzen. Ein angehakter Parameter bekommt eine Entität, mit der er an der Heizung geändert werden kann. Experten-Einstellungen haben einen eigenen Menüpunkt.",
+        "description": "{count} Grundeinstellungen mit aktuellem Wert und Grenzen. Ein angehakter Parameter bekommt eine Entität, mit der er an der Heizung geändert werden kann. Kommt ein Titel mehrfach vor, steht sein Menü an der Heizung dabei, z. B. der Heizkreis. Experten-Einstellungen haben einen eigenen Menüpunkt.",
         "data": {
           "selected_parameters": "Grundeinstellungen"
         }
       },
       "select_expert_parameters": {
         "title": "Schreibbare Parameter: Experten-Einstellungen",
-        "description": "{count} interne Heizungseinstellungen mit aktuellem Wert und Grenzen. Zum Suchen in das Feld tippen; kommt ein Titel mehrfach vor, steht seine Adresse dabei. Nur ändern, wenn Sie wissen, was sie bewirken.",
+        "description": "{count} interne Heizungseinstellungen mit aktuellem Wert und Grenzen. Zum Suchen in das Feld tippen; kommt ein Titel mehrfach vor, steht sein Menü an der Heizung dabei, z. B. der Heizkreis (seine Adresse, solange die Parameterliste nicht neu eingelesen wurde). Nur ändern, wenn Sie wissen, was sie bewirken.",
         "data": {
           "selected_parameters": "Experten-Einstellungen"
         }
@@ -136,10 +137,12 @@
     "progress": {
       "sensors": "Die aktuellen Sensorwerte werden von der Heizung gelesen...",
       "parameters": "Die Grundeinstellungen werden von der Heizung gelesen...",
-      "expert_parameters": "Alle Experten-Einstellungen werden von der Heizung gelesen. Das kann bis zu einer Minute dauern..."
+      "expert_parameters": "Alle Experten-Einstellungen werden von der Heizung gelesen. Das kann bis zu einer Minute dauern...",
+      "rescan_parameters": "Das gesamte Menü der Heizung und alle schreibbaren Parameter werden gelesen. Das kann einige Minuten dauern..."
     },
     "abort": {
-      "cannot_read": "Die Heizung konnte nicht gelesen werden. Prüfen Sie die Verbindung oder warten Sie einen Moment, falls die Integration gerade startet, und versuchen Sie es erneut."
+      "cannot_read": "Die Heizung konnte nicht gelesen werden. Prüfen Sie die Verbindung oder warten Sie einen Moment, falls die Integration gerade startet, und versuchen Sie es erneut.",
+      "rescan_done": "Die Parameterliste wurde neu eingelesen: {count} schreibbare Parameter. Mehrfach vorkommende Titel zeigen jetzt das Menü, in dem sie stehen."
     }
   },
   "entity": {

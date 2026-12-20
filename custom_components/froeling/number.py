@@ -21,8 +21,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_SELECTED_PARAMETERS, CONF_WRITE_ENABLED
-from .coordinator import FroelingCoordinator
-from .entity import FroelingEntity
+from .coordinator import FroelingCoordinator, parse_addresses
+from .entity import KIND_NUMBER, FroelingEntity, is_number_parameter
 from .pyfroeling import WritableParameter
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,13 +60,7 @@ async def async_setup_entry(
 
     coordinator: FroelingCoordinator = entry.runtime_data
 
-    # Parse the selected parameter addresses (stored as hex strings)
-    selected_addrs: set[int] = set()
-    for addr_str in entry.data.get(CONF_SELECTED_PARAMETERS, []):
-        try:
-            selected_addrs.add(int(addr_str, 16))
-        except (ValueError, TypeError):
-            pass
+    selected_addrs = parse_addresses(entry.data.get(CONF_SELECTED_PARAMETERS, []))
 
     if not selected_addrs:
         _LOGGER.debug("number.async_setup_entry: no selected parameters")
@@ -79,20 +73,12 @@ async def async_setup_entry(
         if addr not in selected_addrs:
             continue  # User didn't select this parameter
 
-        # Determine if this is a numeric (range) parameter or a choice parameter.
-        # A parameter is treated as numeric when it has a meaningful non-trivial range
-        # that cannot reasonably be expressed as a small choice list.
-        # Heuristic: if max - min > 10 it is almost certainly a numeric range param.
-        # This keeps the split clean: select handles 0-5 style booleans/enums,
-        # number handles temperature setpoints, time durations, percentages, etc.
-        value_range = param.max_value - param.min_value
-        is_numeric = value_range > 10 or param.digits > 0
-
-        if not is_numeric:
-            # Will be handled by the select platform
+        # A numeric range (temperature setpoints, durations, percentages) is
+        # a number; a small choice set is left to the select platform.
+        if not is_number_parameter(param):
             _LOGGER.debug(
-                "number: skipping 0x%04X '%s' (range=%s, digits=%d) – defer to select",
-                addr, param.title, value_range, param.digits,
+                "number: skipping 0x%04X '%s' (min=%s, max=%s, digits=%d) – defer to select",
+                addr, param.title, param.min_value, param.max_value, param.digits,
             )
             continue
 
@@ -143,9 +129,9 @@ class FroelingNumberEntity(FroelingEntity, NumberEntity):
             The :class:`~pyfroeling.WritableParameter` this entity represents.
             Used to set bounds, units, step size, and the entity name.
         """
-        # Use "NR" (Number Register) as the sensor type tag so the unique_id
-        # does not collide with sensor entities (which use "VA").
-        super().__init__(coordinator, "NR", param.address, param.title)
+        # The kind tag "NR" (Number Register) keeps the unique_id apart from
+        # the sensor ("VA") and select ("SR") entities.
+        super().__init__(coordinator, KIND_NUMBER, param.address, param.title)
 
         # Store the parameter address for coordinator data lookups
         self._address = param.address

@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -58,6 +58,7 @@ from .const import (
     CONF_CONNECTION_TYPE,
     CONF_DEVICE_NAME,
     CONF_HOST,
+    CONF_PARAMETER_PATHS,
     CONF_PARAMETER_TITLES,
     CONF_PORT,
     CONF_SCAN_INTERVAL,
@@ -74,8 +75,21 @@ from .const import (
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
-from .coordinator import cached_parameter_titles, cached_specs, create_client
-from .pyfroeling import FroelingClient, FroelingConnectionError, ValueSpec, WritableParameter
+from .coordinator import (
+    cached_parameter_paths,
+    cached_parameter_titles,
+    cached_specs,
+    create_client,
+)
+from .pyfroeling import (
+    FroelingClient,
+    FroelingConnectionError,
+    FroelingError,
+    ValueSpec,
+    WritableParameter,
+    menu_paths,
+)
+from .pyfroeling.const import WRITABLE_MENU_TYPES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -120,13 +134,14 @@ async def _validate_and_discover(
 
 
 def _sensors_to_select_options(sensors: list[DiscoveredSensor]) -> tuple[list[SelectOptionDict], list[str]]:
-    title_counts = Counter(s.spec.title for s in sensors)
+    # Repeated titles are told apart by their address.
+    hints = _duplicate_hints({s.spec.address: s.spec.title for s in sensors}, {})
     options: list[SelectOptionDict] = []
     preselected: list[str] = []
 
     for sensor in sensors:
         title = sensor.spec.title
-        addr_hex = f"0x{sensor.spec.address:04X}"
+        addr_hex = _address_key(sensor.spec.address)
         unit = sensor.spec.unit.strip() if sensor.spec.unit else ""
 
         if sensor.readable and sensor.value is not None:
@@ -137,8 +152,8 @@ def _sensors_to_select_options(sensors: list[DiscoveredSensor]) -> tuple[list[Se
         else:
             label = title
 
-        if title_counts[title] > 1:
-            label = f"{label}  [{addr_hex}]"
+        if sensor.spec.address in hints:
+            label = f"{label}  [{hints[sensor.spec.address]}]"
 
         options.append(SelectOptionDict(value=addr_hex, label=label))
         if sensor.readable and sensor.value is not None and sensor.value != 0.0:
@@ -175,33 +190,63 @@ def _format_param_value(param: WritableParameter) -> str:
     return _format_number(param.value, param.digits)
 
 
-def _duplicate_titles(titles: Collection[str]) -> set[str]:
-    """Return the titles that occur more than once in ``titles``.
+def _address_key(address: int) -> str:
+    """Return ``address`` the way selections and caches store it: "0x006E"."""
+    return f"0x{address:04X}"
+
+
+def _duplicate_hints(titles: Mapping[int, str], paths: Mapping[int, str]) -> dict[int, str]:
+    """Return what tells each repeated title apart, by parameter address.
 
     A controller repeats its settings for every heating circuit, boiler and
     buffer under the same title (13 times "Maximale Vorlauftemperatur" on a
-    P1 Pellet); those need their address to be told apart.
+    P1 Pellet).  Such a parameter is told apart by its menu path ("Heizen ›
+    Heizkreis 2"), as on the controller's own display.  Where no path is
+    known (an entry from before they were stored) it is the address, and
+    where two of them share title and path it is both.
+
+    Parameters
+    ----------
+    titles:
+        Address -> title of the *whole* parameter set, also when a list only
+        shows a part of it (basic or expert): a title repeated across both
+        parts needs its hint in each.
+    paths:
+        Address -> menu path, for the parameters whose path is known.
+
+    Returns
+    -------
+    dict[int, str]
+        Address -> hint, only for the parameters whose title is repeated.
     """
-    return {title for title, count in Counter(titles).items() if count > 1}
+    title_counts = Counter(titles.values())
+    place_counts = Counter((title, paths.get(address, "")) for address, title in titles.items())
+
+    hints: dict[int, str] = {}
+    for address, title in titles.items():
+        if title_counts[title] < 2:
+            continue
+        path = paths.get(address, "")
+        if not path:
+            hints[address] = _address_key(address)
+        elif place_counts[(title, path)] > 1:
+            hints[address] = f"{path}, {_address_key(address)}"
+        else:
+            hints[address] = path
+    return hints
 
 
 def _params_to_select_options(
-    params: list[WritableParameter], duplicate_titles: Collection[str] | None = None
+    params: list[WritableParameter], hints: Mapping[int, str]
 ) -> list[SelectOptionDict]:
     """Convert writable parameters to select options with readable labels.
 
-    A label reads ``title = value unit  (min: x, max: y)``; a title in
-    ``duplicate_titles`` also gets its address (``[0x006E]``).  Pass the
-    duplicates of the *whole* parameter set when ``params`` is only a part of
-    it (basic or expert), so a title repeated across both parts is still
-    marked.  By default they are taken from ``params`` itself.
+    A label reads ``title = value unit  (min: x, max: y)``; a parameter in
+    ``hints`` (see :func:`_duplicate_hints`) also gets its hint in brackets
+    (``[Heizen › Heizkreis 2]`` or ``[0x006E]``).
     """
-    if duplicate_titles is None:
-        duplicate_titles = _duplicate_titles([p.title for p in params])
-
     options: list[SelectOptionDict] = []
     for param in params:
-        addr_hex = f"0x{param.address:04X}"
         val_str = _format_param_value(param)
         min_str = _format_number(param.min_value, param.digits)
         max_str = _format_number(param.max_value, param.digits)
@@ -210,10 +255,48 @@ def _params_to_select_options(
         if unit:
             label += f" {unit}"
         label += f"  (min: {min_str}, max: {max_str})"
-        if param.title in duplicate_titles:
-            label += f"  [{addr_hex}]"
-        options.append(SelectOptionDict(value=addr_hex, label=label))
+        if param.address in hints:
+            label += f"  [{hints[param.address]}]"
+        options.append(SelectOptionDict(value=_address_key(param.address), label=label))
     return options
+
+
+async def _discover_parameters(
+    client: FroelingClient,
+) -> tuple[list[WritableParameter], dict[int, str]]:
+    """Walk the controller's menu for its writable parameters.
+
+    This is the slow way to learn them (the menu list has more than a
+    thousand entries, and every parameter is read once); its result is
+    cached in the config entry.  Nothing is written to the heater.
+
+    Returns
+    -------
+    tuple[list[WritableParameter], dict[int, str]]
+        The writable parameters that could be read, and the menu path of
+        each one that sits in a named menu (address -> path).
+    """
+    menu_items = await client.discover_menu()
+    params = await client.get_writable_parameters(menu_items)
+    # Only the parameters' own menu entries: a sensor can have the same
+    # address and sit in another menu.
+    paths = menu_paths(menu_items, kinds=WRITABLE_MENU_TYPES)
+    return params, {p.address: paths[p.address] for p in params if p.address in paths}
+
+
+def _parameter_cache(
+    params: list[WritableParameter], paths: Mapping[int, str]
+) -> dict[str, dict[str, str]]:
+    """Return the config entry data that caches a menu walk's result.
+
+    The titles let the coordinator and the options label parameters without
+    walking the menu again (the title mapping survives HA restarts because
+    it is part of the config entry); the paths tell repeated titles apart.
+    """
+    return {
+        CONF_PARAMETER_TITLES: {_address_key(p.address): p.title for p in params},
+        CONF_PARAMETER_PATHS: {_address_key(address): path for address, path in paths.items()},
+    }
 
 
 def _is_expert_param(param: WritableParameter) -> bool:
@@ -316,6 +399,8 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovered: list[DiscoveredSensor] = []
         self._write_enabled: bool = False
         self._writable_params: list[WritableParameter] = []
+        # Menu path of each writable parameter that has one (address -> path).
+        self._parameter_paths: dict[int, str] = {}
         self._selected_sensors: list[str] = []
         self._selected_basic_params: list[str] = []
         # Background tasks for progress steps
@@ -472,8 +557,13 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _do_param_discovery(self) -> None:
         """Background task for parameter discovery."""
         async with _temporary_client(self._connection_data()) as client:
-            menu_items = await client.discover_menu()
-            self._writable_params = await client.get_writable_parameters(menu_items)
+            self._writable_params, self._parameter_paths = await _discover_parameters(client)
+
+    def _parameter_hints(self) -> dict[int, str]:
+        """What tells repeated titles apart, over basic and expert parameters together."""
+        return _duplicate_hints(
+            {p.address: p.title for p in self._writable_params}, self._parameter_paths
+        )
 
     async def async_step_discover_params(self, user_input=None) -> ConfigFlowResult:
         """Show progress spinner while discovering parameters."""
@@ -522,10 +612,7 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
         basic_params = [p for p in self._writable_params if not _is_expert_param(p)]
         expert_count = sum(1 for p in self._writable_params if _is_expert_param(p))
 
-        # Duplicates are counted over basic and expert parameters together.
-        options = _params_to_select_options(
-            basic_params, _duplicate_titles([p.title for p in self._writable_params])
-        )
+        options = _params_to_select_options(basic_params, self._parameter_hints())
         schema = vol.Schema({
             vol.Required(CONF_SELECTED_PARAMETERS, default=[]): SelectSelector(
                 SelectSelectorConfig(options=options, multiple=True, mode=SelectSelectorMode.LIST)
@@ -567,9 +654,7 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self._create_config_entry(selected_parameters=all_selected)
 
         expert_params = [p for p in self._writable_params if _is_expert_param(p)]
-        options = _params_to_select_options(
-            expert_params, _duplicate_titles([p.title for p in self._writable_params])
-        )
+        options = _params_to_select_options(expert_params, self._parameter_hints())
 
         # Hundreds of entries: a dropdown, which can be searched by typing.
         schema = vol.Schema({
@@ -603,14 +688,10 @@ class FroelingConfigFlow(ConfigFlow, domain=DOMAIN):
         # -----------------------------------------------------------------------
         # Bug 1 fix: store writable parameter titles so the coordinator can label
         # parameters by their real names (e.g. "Betriebsart") instead of showing
-        # the generic "Parameter 0x02F5" fallback.  The title mapping survives
-        # across HA restarts because it is embedded in the config entry data.
+        # the generic "Parameter 0x02F5" fallback, and their menu paths so the
+        # options can tell repeated titles apart.
         # -----------------------------------------------------------------------
-        param_titles: dict[str, str] = {}
-        for param in self._writable_params:
-            addr_hex = f"0x{param.address:04X}"
-            param_titles[addr_hex] = param.title
-        data[CONF_PARAMETER_TITLES] = param_titles
+        data.update(_parameter_cache(self._writable_params, self._parameter_paths))
 
         # -----------------------------------------------------------------------
         # Bug 4 / Bug 5 fix: cache the discovered sensor specs in the config entry
@@ -697,9 +778,14 @@ class FroelingOptionsFlow(OptionsFlow):
         a short tick list.  Only offered in write mode.
       - ``expert_parameters``: all other writable settings, as a dropdown
         that can be searched by typing.  Only offered in write mode.
+      - ``rescan_parameters``: walks the controller's menu again and stores
+        which writable parameters exist and in which menu each one sits.
+        That is what setup does; an entry set up before the menu paths were
+        stored gets them this way.  Only offered in write mode.
 
-    The three lists are read behind a progress spinner.  Nothing in this flow
-    writes to the heater: it only changes which entities exist.
+    The three lists and the rescan are read behind a progress spinner.
+    Nothing in this flow writes to the heater: it only changes which entities
+    exist and what the integration knows about the parameters.
     """
 
     def __init__(self, config_entry: ConfigEntry) -> None:
@@ -710,6 +796,9 @@ class FroelingOptionsFlow(OptionsFlow):
         # What the last read found, for the form that follows it.
         self._sensor_options: list[SelectOptionDict] = []
         self._param_options: list[SelectOptionDict] = []
+        # What a rescan found: the titles and menu paths to cache (see
+        # _parameter_cache).
+        self._rescan_cache: dict[str, dict[str, str]] = {}
 
     # ------------------------------------------------------------------
     # Menu
@@ -719,7 +808,7 @@ class FroelingOptionsFlow(OptionsFlow):
         """Show the menu; the parameter lists only exist in write mode."""
         menu_options = ["general", "sensors"]
         if self._config_entry.data.get(CONF_WRITE_ENABLED, False):
-            menu_options += ["parameters", "expert_parameters"]
+            menu_options += ["parameters", "expert_parameters", "rescan_parameters"]
         return self.async_show_menu(step_id="init", menu_options=menu_options)
 
     # ------------------------------------------------------------------
@@ -820,7 +909,7 @@ class FroelingOptionsFlow(OptionsFlow):
             if titles:
                 from .known_params import is_basic_param
 
-                all_titles = list(titles.values())
+                paths = cached_parameter_paths(self._config_entry.data)
                 wanted = {
                     address: title for address, title in titles.items()
                     if is_basic_param(address) != expert
@@ -828,11 +917,14 @@ class FroelingOptionsFlow(OptionsFlow):
                 writable = await client.read_parameters(wanted) if wanted else []
             else:
                 # An entry from before the title cache: walk the menu.
-                found = await client.get_writable_parameters(await client.discover_menu())
-                all_titles = [p.title for p in found]
+                found, paths = await _discover_parameters(client)
+                titles = {p.address: p.title for p in found}
                 writable = [p for p in found if _is_expert_param(p) == expert]
-        # A title repeated anywhere in the whole set gets its address.
-        self._param_options = _params_to_select_options(writable, _duplicate_titles(all_titles))
+        # A title repeated anywhere in the whole set gets its menu path (or,
+        # without one, its address).
+        self._param_options = _params_to_select_options(
+            writable, _duplicate_hints(titles, paths)
+        )
 
     async def _read_basic_parameters(self) -> None:
         """Read the basic parameters (bound for use as a progress task)."""
@@ -878,6 +970,53 @@ class FroelingOptionsFlow(OptionsFlow):
         return self._selection_form(
             "select_expert_parameters", CONF_SELECTED_PARAMETERS, self._param_options,
             SelectSelectorMode.DROPDOWN,
+        )
+
+    # ------------------------------------------------------------------
+    # Reading the parameter list again
+    # ------------------------------------------------------------------
+
+    async def _rescan_parameters(self) -> None:
+        """Walk the controller's menu for its writable parameters and paths."""
+        async with _entry_client(self._config_entry) as client:
+            params, paths = await _discover_parameters(client)
+        if not params:
+            # A walk that was cut short or answered with an empty list; the
+            # parameters known so far must not be forgotten over it.
+            raise FroelingError("The heater listed no writable parameters")
+        self._rescan_cache = _parameter_cache(params, paths)
+
+    async def async_step_rescan_parameters(self, user_input=None) -> ConfigFlowResult:
+        """Read the parameter list again, then store it."""
+        return await self._async_read_step(
+            "rescan_parameters", self._rescan_parameters, "rescan_done"
+        )
+
+    async def async_step_rescan_done(self, user_input=None) -> ConfigFlowResult:
+        """Store what the rescan found and end the flow with its result.
+
+        Only the cache of titles and menu paths is replaced; the selection
+        and the heater stay as they are.  A selected parameter the rescan
+        could not read (one unanswered request in a walk of minutes) keeps
+        its cached title and path: without them its entity would be renamed
+        to "Parameter 0x..." and it would be missing from the lists, where
+        it is deselected.  The entry reloads itself when its data changes.
+        """
+        data = self._config_entry.data
+        cache = self._rescan_cache
+        found = len(cache[CONF_PARAMETER_TITLES])
+        unread = [
+            addr_key for addr_key in data.get(CONF_SELECTED_PARAMETERS, [])
+            if addr_key not in cache[CONF_PARAMETER_TITLES]
+        ]
+        for key, fresh in cache.items():
+            known = data.get(key, {})
+            fresh.update({a: known[a] for a in unread if a in known})
+        self.hass.config_entries.async_update_entry(
+            self._config_entry, data={**data, **cache}
+        )
+        return self.async_abort(
+            reason="rescan_done", description_placeholders={"count": str(found)}
         )
 
     # ------------------------------------------------------------------

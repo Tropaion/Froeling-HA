@@ -65,6 +65,12 @@ class _Fault:
                                           # forwarding this request (heater still answers)
 
 
+# Client timing for tests that talk to the fake: short, to keep the suite
+# fast (the production defaults are larger).
+TIMEOUT = 0.3
+RESYNC_QUIET = 0.05
+
+
 class FakeHeater:
     """asyncio TCP server that behaves like a serial bridge + heater."""
 
@@ -97,6 +103,16 @@ class FakeHeater:
         # title, all of type 0x07 PAR), and that list's cursor.
         self.menu: dict[int, str] = {0x0100: "Kesselsolltemperatur", 0x0101: "Betriebsart"}
         self._menu_pos = 0
+        # The menus those parameters sit in, as (parent ID, own ID, title),
+        # and the ID of the menu each parameter is listed in (address ->
+        # menu ID; 0 = in no menu).  The controller lists a menu's entries
+        # with ``parent`` = that menu's own ("child") ID.
+        self.menu_groups: list[tuple[int, int, str]] = []
+        self.menu_parent: dict[int, int] = {}
+        # Further entries of the menu list, sent before the parameters, as
+        # (menu type, parent ID, own ID, address, title): e.g. a sensor
+        # (type 0x03), whose addresses overlap those of the parameters.
+        self.menu_extra: list[tuple[int, int, int, int, str]] = []
         # Writable parameters: address -> raw value.
         self.params: dict[int, int] = {0x0100: 650, 0x0101: 1}
         # Their GET_PARAMETER metadata: address -> (digits, factor, raw min,
@@ -107,6 +123,8 @@ class FakeHeater:
             0x0100: (1, 10, 0, 900),
             0x0101: (0, 1, 0, 3),
         }
+        # Their unit byte (default: the degree sign).
+        self.param_unit: dict[int, bytes] = {}
         self.requests: list[int] = []        # command codes, in arrival order
         # Raw bytes sent as soon as a client connects (bridges that replay
         # serial data buffered while no TCP client was connected).
@@ -216,20 +234,30 @@ class FakeHeater:
         if cmd in (Command.GET_MENU_LIST_FIRST, Command.GET_MENU_LIST_NEXT):
             if cmd == Command.GET_MENU_LIST_FIRST:
                 self._menu_pos = 0
-            if self._menu_pos >= len(self.menu):
+            # The menus first (type 0x2A, no address), then the extra
+            # entries, then the parameters (type 0x07 PAR, own ID 0), each as
+            # (type, parent, child, address, title).
+            entries = [
+                (0x2A, parent, child, 0, title) for parent, child, title in self.menu_groups
+            ] + self.menu_extra + [
+                (0x07, self.menu_parent.get(address, 0), 0, address, title)
+                for address, title in self.menu.items()
+            ]
+            if self._menu_pos >= len(entries):
                 return [(cmd, b"\x00")]                   # end of list
-            address, title = list(self.menu.items())[self._menu_pos]
+            menu_type, parent, child, address, title = entries[self._menu_pos]
             self._menu_pos += 1
-            # more=1, type=0x07 (PAR), spare, parent, child, 18 spare bytes,
-            # address, 2 spare bytes, title (see parse_menu_entry_response)
-            return [(cmd, b"\x01\x07\x00" + struct.pack(">HH", 0, self._menu_pos)
+            # more=1, type, spare, parent, child, 18 spare bytes, address,
+            # 2 spare bytes, title (see parse_menu_entry_response)
+            return [(cmd, bytes([0x01, menu_type, 0x00]) + struct.pack(">HH", parent, child)
                      + bytes(18) + struct.pack(">H", address) + b"\x00\x00"
                      + title.encode("latin-1") + b"\x00")]
         if cmd == Command.GET_PARAMETER:
             (address,) = struct.unpack(">H", req[:2])
             raw = self.params.get(address, 0)
             digits, factor, low, high = self.param_meta.get(address, (1, 10, 0, 900))
-            payload = (b"\x00" + struct.pack(">H", address) + b"\xB0"
+            payload = (b"\x00" + struct.pack(">H", address)
+                       + self.param_unit.get(address, b"\xB0")
                        + struct.pack(">BH", digits, factor) + struct.pack(">hhhh", raw, low, high, low)
                        + b"\x00\x00\x00")
             return [(cmd, payload)]

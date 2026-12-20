@@ -31,12 +31,14 @@ pytest.importorskip("pytest_homeassistant_custom_component")
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
+from homeassistant.helpers import entity_registry as er  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.froeling.const import (  # noqa: E402
     CONF_CONNECTION_TYPE,
     CONF_DEVICE_NAME,
     CONF_HOST,
+    CONF_PARAMETER_PATHS,
     CONF_PARAMETER_TITLES,
     CONF_PORT,
     CONF_SELECTED_PARAMETERS,
@@ -82,6 +84,8 @@ def _entry_for(
     write: bool = False,
     cached_specs: bool = True,
     selected: list[str] | None = None,
+    paths: dict[str, str] | None = None,
+    sensor_unit: str = "°C",
 ) -> MockConfigEntry:
     """A config entry for the fake heater, with cached sensor specs.
 
@@ -89,7 +93,9 @@ def _entry_for(
     fake's menu (by default a numeric setpoint and a 0-3 choice); ``selected``
     narrows the parameters that get entities to those addresses.  With
     ``cached_specs=False`` it looks like an entry from before the spec cache,
-    so setup and the options flow have to walk the sensor list.
+    so setup and the options flow have to walk the sensor list.  ``paths``
+    are cached menu paths (none: an entry from before they were stored) and
+    ``sensor_unit`` is the unit the cached specs carry.
     """
     params = {f"0x{a:04X}": title for a, title in heater.menu.items()} if write else {}
     return MockConfigEntry(
@@ -105,8 +111,9 @@ def _entry_for(
             CONF_WRITE_ENABLED: write,
             CONF_SELECTED_PARAMETERS: list(params) if selected is None else selected,
             CONF_PARAMETER_TITLES: params,
+            **({} if paths is None else {CONF_PARAMETER_PATHS: paths}),
             CONF_SENSOR_SPECS: [
-                {"address": a, "factor": 1, "unit": "°C",
+                {"address": a, "factor": 1, "unit": sensor_unit,
                  "title": f"Sensor {a:02X}", "menu_type": 3}
                 for a in ADDRESSES
             ] if cached_specs else [],
@@ -118,16 +125,22 @@ def _entry_for(
 async def setup_entry(hass: HomeAssistant, heater: FakeHeater):
     """Factory: create and set up a config entry, unloaded after the test.
 
-    Call as ``await setup_entry(fake=None, **kwargs)``; ``fake`` defaults to
-    the ``heater`` fixture and ``kwargs`` go to :func:`_entry_for`.  Entries
+    Call as ``await setup_entry(fake=None, prepare=None, **kwargs)``; ``fake``
+    defaults to the ``heater`` fixture and ``kwargs`` go to :func:`_entry_for`.
+    ``prepare(entry)`` runs after the entry was added and before it is set
+    up, e.g. to put entities of an earlier run into the registry.  Entries
     are unloaded at teardown even if the test failed half-way.
     """
     entries: list[MockConfigEntry] = []
 
-    async def _setup(fake: FakeHeater | None = None, **kwargs) -> MockConfigEntry:
+    async def _setup(
+        fake: FakeHeater | None = None, prepare=None, **kwargs
+    ) -> MockConfigEntry:
         entry = _entry_for(fake or heater, **kwargs)
         entry.add_to_hass(hass)
         entries.append(entry)
+        if prepare is not None:
+            prepare(entry)
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
@@ -195,6 +208,32 @@ def _add_heating_parameters(heater: FakeHeater) -> None:
         0x006E: (0, 2, 20, 110),
         0x007C: (0, 2, 20, 110),
     })
+
+
+def _add_heating_menus(heater: FakeHeater) -> None:
+    """Sort the heating parameters into the menus of two heating circuits."""
+    heater.menu_groups = [(1, 10, "Heizen"), (10, 20, "Heizkreis 1"), (10, 30, "Heizkreis 2")]
+    heater.menu_parent = {0x004C: 20, 0x006E: 20, 0x007C: 30}
+
+
+def _registered(hass: HomeAssistant, entry: MockConfigEntry) -> set[str]:
+    """Kind and address of the entry's registered entities, e.g. ``NR_0x004c``.
+
+    That is the end of an entity's unique ID: VA is a sensor, NR a number, SR
+    a select; UD and ERR are the fixed state and error entities.
+    """
+    return {
+        e.unique_id.removeprefix(f"{entry.entry_id}_")
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    }
+
+
+# The state and error entities every entry has, whatever is selected.
+FIXED_ENTITIES = {
+    "UD_0x0001", "UD_0x0002", "ERR_0x0000", "ERR_0x0001", "ERR_0x0002", "ERR_0x0003",
+}
+# The entities of the sensors an entry of _entry_for has selected.
+SENSOR_ENTITIES = {f"VA_0x{a:04x}" for a in ADDRESSES}
 
 
 def _assert_values_current(entry: MockConfigEntry, heater: FakeHeater) -> None:
@@ -388,7 +427,7 @@ async def test_options_flow_during_setup_does_not_connect(
     ("write", "expected"),
     [
         (False, ["general", "sensors"]),
-        (True, ["general", "sensors", "parameters", "expert_parameters"]),
+        (True, ["general", "sensors", "parameters", "expert_parameters", "rescan_parameters"]),
     ],
 )
 async def test_options_menu_offers_parameters_only_in_write_mode(
@@ -483,12 +522,13 @@ async def test_options_saving_one_parameter_list_keeps_the_other(
     assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x004C"]
 
     assert Command.SET_PARAMETER not in heater.requests
-    # The entry reloaded with the new selection.  (The entities of deselected
-    # parameters stay behind in the registry, unavailable, as before.)
-    (number,) = [s for s in hass.states.async_all("number") if s.state != "unavailable"]
+    # The entry reloaded with the new selection, and the entities of the
+    # deselected parameters are gone instead of staying behind unavailable.
+    (number,) = hass.states.async_all("number")
     assert number.attributes["friendly_name"].endswith(
         "Gewünschte Raumtemperatur während des Heizbetriebs"
     )
+    assert _registered(hass, entry) - FIXED_ENTITIES == SENSOR_ENTITIES | {"NR_0x004c"}
 
 
 async def test_options_sensors_are_searchable_and_saved(
@@ -507,6 +547,230 @@ async def test_options_sensors_are_searchable_and_saved(
 
     assert entry.data[CONF_SELECTED_SENSORS] == ["0x0002"]
     assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x0100", "0x0101"]
+    # The two deselected sensors lost their entities; nothing else did.
+    assert _registered(hass, entry) == FIXED_ENTITIES | {"VA_0x0002", "NR_0x0100", "SR_0x0101"}
+    # One selected sensor plus the four fixed sensors that are enabled.
+    assert len(hass.states.async_all("sensor")) == 1 + 4
+
+
+def _register(hass: HomeAssistant, entry: MockConfigEntry, domain: str, kind: str) -> None:
+    """Put an entity of an earlier run into the registry."""
+    er.async_get(hass).async_get_or_create(
+        domain, DOMAIN, f"{entry.entry_id}_{kind}", config_entry=entry
+    )
+
+
+async def test_entity_of_the_other_kind_is_removed(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """A choice that turns out to be a number loses its old select entity.
+
+    Up to 1.1.1 the room setpoint was decoded with limits 5-15 and became a
+    select; with its real limits of 10-30 it is a number.
+    """
+    _add_heating_parameters(heater)
+    entry = await setup_entry(
+        write=True, selected=["0x004C"],
+        prepare=lambda entry: _register(hass, entry, "select", "SR_0x004c"),
+    )
+
+    assert _registered(hass, entry) - FIXED_ENTITIES == SENSOR_ENTITIES | {"NR_0x004c"}
+
+
+async def test_entity_of_selected_parameter_that_could_not_be_read_is_kept(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """A parameter that is still selected keeps its entity through a bad read.
+
+    Its entity cannot be created without a first value, but removing it from
+    the registry would throw away its name, area and history link over a
+    hiccup on the line.
+    """
+    heater.on_next(Command.GET_PARAMETER, address=0x0100, delay=1.0)   # > client timeout
+    entry = await setup_entry(
+        write=True,
+        prepare=lambda entry: _register(hass, entry, "number", "NR_0x0100"),
+    )
+
+    assert 0x0100 not in entry.runtime_data.data.parameters
+    assert {"NR_0x0100", "SR_0x0101"} <= _registered(hass, entry)
+
+
+async def test_parameter_entities_are_removed_without_write_mode(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """With write mode off no parameter gets an entity, so none stays behind."""
+    entry = await setup_entry(
+        write=False,
+        prepare=lambda entry: _register(hass, entry, "number", "NR_0x0100"),
+    )
+
+    assert _registered(hass, entry) == FIXED_ENTITIES | SENSOR_ENTITIES
+
+
+async def test_all_sensors_keep_their_entities_without_a_selection(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """An entry without a sensor selection has an entity for every sensor."""
+    entry = await setup_entry(
+        prepare=lambda entry: hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_SELECTED_SENSORS: []}
+        ),
+    )
+
+    assert _registered(hass, entry) == FIXED_ENTITIES | SENSOR_ENTITIES
+
+
+async def test_parameter_units(hass: HomeAssistant, heater: FakeHeater, setup_entry) -> None:
+    """Minutes are shown as "min" and the air setpoint as "m/s", not as "m"."""
+    air = "Luftmenge welche im Vorbereiten bei der P4 Pellet 8/15 erreicht werden soll"
+    heater.menu.update({0x0032: "Maximale Zünddauer", 0x02CF: air})
+    # Raw values, limits and factors as a real P1 Pellet reports them:
+    # minutes stored in seconds (factor 60) and a speed with two decimals.
+    heater.params.update({0x0032: 600, 0x02CF: 150})
+    heater.param_meta.update({0x0032: (0, 60, 0, 500), 0x02CF: (2, 100, 0, 500)})
+    heater.param_unit.update({0x0032: b"m", 0x02CF: b"m"})
+    await setup_entry(write=True, selected=["0x0032", "0x02CF"])
+
+    numbers = {
+        s.attributes["friendly_name"]: (float(s.state), s.attributes["unit_of_measurement"])
+        for s in hass.states.async_all("number")
+    }
+    assert numbers == {"Maximale Zünddauer": (10.0, "min"), air: (1.5, "m/s")}
+
+
+async def test_sensor_unit_cached_with_a_control_character_is_cleaned(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """Units stored by an earlier version lose their leading non-text byte."""
+    await setup_entry(sensor_unit="\x02A")
+
+    units = {
+        s.attributes.get("unit_of_measurement")
+        for s in hass.states.async_all("sensor") if "Sensor 0" in s.name
+    }
+    assert units == {"A"}
+
+
+async def test_options_rescan_stores_titles_and_menu_paths(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """Reading the parameter list again adds the menu each parameter sits in.
+
+    An entry set up before the paths were stored only knows the titles; the
+    lists then tell repeated titles apart by their menu (the heating
+    circuit) instead of by their address.  Nothing is written to the heater.
+    """
+    entry = await setup_entry(write=True, selected=["0x0100"])
+    assert CONF_PARAMETER_PATHS not in entry.data
+    _add_heating_parameters(heater)
+    _add_heating_menus(heater)
+    heater.requests.clear()
+
+    result = await _open_options(hass, entry, "rescan_parameters")
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "rescan_done"
+    assert result["description_placeholders"] == {"count": "5"}
+    assert entry.data[CONF_PARAMETER_TITLES] == {
+        f"0x{address:04X}": title for address, title in heater.menu.items()
+    }
+    assert entry.data[CONF_PARAMETER_PATHS] == {
+        "0x004C": "Heizen › Heizkreis 1",
+        "0x006E": "Heizen › Heizkreis 1",
+        "0x007C": "Heizen › Heizkreis 2",
+    }
+    assert entry.data[CONF_SELECTED_PARAMETERS] == ["0x0100"]
+    assert Command.SET_PARAMETER not in heater.requests
+
+    basic = await _open_options(hass, entry, "parameters")
+    expert = await _open_options(hass, entry, "expert_parameters")
+    assert _labels(basic, CONF_SELECTED_PARAMETERS)["0x006E"] == (
+        "Maximale Vorlauftemperatur = 75 °C  (min: 20, max: 110)  [Heizen › Heizkreis 1]"
+    )
+    assert _labels(expert, CONF_SELECTED_PARAMETERS)["0x007C"] == (
+        "Maximale Vorlauftemperatur = 75 °C  (min: 20, max: 110)  [Heizen › Heizkreis 2]"
+    )
+    # A title that occurs only once needs no hint.
+    assert _labels(basic, CONF_SELECTED_PARAMETERS)["0x004C"].endswith("(min: 10, max: 30)")
+
+
+async def test_options_rescan_keeps_a_selected_parameter_it_could_not_read(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """One unanswered read during the long rescan does not unname an entity.
+
+    A parameter that is in use keeps its title and menu path; without them
+    its entity would be called "Parameter 0x0100" and it could no longer be
+    found in the lists to deselect it.
+    """
+    entry = await setup_entry(
+        write=True, selected=["0x0100"], paths={"0x0100": "Kessel", "0x0101": "Anlage"}
+    )
+    heater.on_next(Command.GET_PARAMETER, address=0x0100, delay=1.0)   # > client timeout
+
+    result = await _open_options(hass, entry, "rescan_parameters")
+    await hass.async_block_till_done()
+
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "rescan_done")
+    assert entry.data[CONF_PARAMETER_TITLES] == {
+        "0x0100": "Kesselsolltemperatur", "0x0101": "Betriebsart",
+    }
+    # The fake lists its parameters in no menu, so only the kept path is left.
+    assert entry.data[CONF_PARAMETER_PATHS] == {"0x0100": "Kessel"}
+
+
+async def test_options_rescan_finds_a_parameter_at_the_address_of_a_sensor(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """The sensor's menu entry neither hides the parameter nor names its menu."""
+    entry = await setup_entry(write=True, selected=[])
+    heater.menu_groups = [(1, 10, "Zustand"), (1, 20, "Einstellungen")]
+    heater.menu_extra = [(0x03, 10, 0, 0x0200, "Füllstand im Pelletsbehälter")]
+    heater.menu[0x0200] = "Kesselsolltemperatur"
+    heater.menu_parent = {0x0200: 20}
+
+    await _open_options(hass, entry, "rescan_parameters")
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_PARAMETER_TITLES]["0x0200"] == "Kesselsolltemperatur"
+    assert entry.data[CONF_PARAMETER_PATHS] == {"0x0200": "Einstellungen"}
+
+
+async def test_options_rescan_that_finds_nothing_keeps_the_cache(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """An empty menu list (a failed walk) does not wipe the known parameters."""
+    entry = await setup_entry(write=True)
+    titles = dict(entry.data[CONF_PARAMETER_TITLES])
+    heater.menu.clear()
+
+    result = await _open_options(hass, entry, "rescan_parameters")
+
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "cannot_read")
+    assert entry.data[CONF_PARAMETER_TITLES] == titles
+
+
+async def test_options_same_title_in_the_same_menu_keeps_its_address(
+    hass: HomeAssistant, heater: FakeHeater, setup_entry
+) -> None:
+    """Where the menu does not tell two parameters apart, the address does."""
+    _add_heating_parameters(heater)
+    entry = await setup_entry(write=True, selected=[], paths={
+        "0x006E": "Heizen › Heizkreis 1",
+        "0x007C": "Heizen › Heizkreis 1",
+    })
+
+    basic = await _open_options(hass, entry, "parameters")
+    expert = await _open_options(hass, entry, "expert_parameters")
+
+    assert _labels(basic, CONF_SELECTED_PARAMETERS)["0x006E"].endswith(
+        "[Heizen › Heizkreis 1, 0x006E]"
+    )
+    assert _labels(expert, CONF_SELECTED_PARAMETERS)["0x007C"].endswith(
+        "[Heizen › Heizkreis 1, 0x007C]"
+    )
 
 
 async def test_number_takes_limits_and_step_from_the_heater(
@@ -618,6 +882,8 @@ async def test_user_flow_with_write_mode_retries_unanswered_check(
     parameter discovery connects.  An unanswered CHECK must lead to a retry,
     not to write mode being switched off silently.
     """
+    heater.menu_groups = [(1, 10, "Kessel"), (10, 11, "Temperaturen")]
+    heater.menu_parent = {0x0100: 11}
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"next_step_id": "network"}
@@ -654,6 +920,8 @@ async def test_user_flow_with_write_mode_retries_unanswered_check(
     assert result["data"][CONF_WRITE_ENABLED] is True
     assert result["data"][CONF_SELECTED_PARAMETERS] == ["0x0100"]
     assert result["data"][CONF_PARAMETER_TITLES]["0x0100"] == "Kesselsolltemperatur"
+    # The menu each parameter sits in is stored with it (0x0101 is in none).
+    assert result["data"][CONF_PARAMETER_PATHS] == {"0x0100": "Kessel › Temperaturen"}
 
     entry = result["result"]
     await hass.async_block_till_done()

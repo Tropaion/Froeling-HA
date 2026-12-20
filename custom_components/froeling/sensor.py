@@ -26,8 +26,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import UNIT_DEVICE_CLASS_MAP
-from .coordinator import FroelingCoordinator
-from .entity import FroelingEntity
+from .coordinator import FroelingCoordinator, parse_addresses
+from .entity import KIND_SENSOR, FroelingEntity
 from .pyfroeling import ErrorState
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,12 +70,7 @@ async def async_setup_entry(
     from .const import CONF_SELECTED_SENSORS
 
     selected = entry.data.get(CONF_SELECTED_SENSORS, [])
-    selected_addrs = set()
-    for addr_str in selected:
-        try:
-            selected_addrs.add(int(addr_str, 16))
-        except ValueError:
-            pass
+    selected_addrs = parse_addresses(selected)
 
     for spec in coordinator.data.specs:
         # If a selection exists, only create entities for selected addresses.
@@ -83,9 +78,7 @@ async def async_setup_entry(
         if selected and spec.address not in selected_addrs:
             continue
         entities.append(
-            FroelingValueSensor(
-                coordinator, spec.address, spec.title, spec.unit, sensor_type="VA"
-            )
+            FroelingValueSensor(coordinator, spec.address, spec.title, spec.unit)
         )
 
     # --- Fixed "meta" sensors ---
@@ -125,7 +118,7 @@ class FroelingValueSensor(FroelingEntity, SensorEntity):
         address: int,
         name: str,
         unit: str,
-        sensor_type: str = "VA",
+        sensor_type: str = KIND_SENSOR,
     ) -> None:
         """Initialise the value sensor.
 

@@ -11,7 +11,7 @@ HA coordinator docs:
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -23,6 +23,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .const import (
     CONF_CONNECTION_TYPE,
     CONF_HOST,
+    CONF_PARAMETER_PATHS,
     CONF_PARAMETER_TITLES,
     CONF_PORT,
     CONF_SCAN_INTERVAL,
@@ -46,6 +47,7 @@ from .pyfroeling import (
     ValueSpec,
     WritableParameter,
 )
+from .pyfroeling.commands import normalize_unit
 from .pyfroeling.const import MenuStructType
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,12 +58,16 @@ def cached_specs(data: Mapping[str, Any]) -> list[ValueSpec]:
 
     Empty for entries created before the cache existed; those have to walk
     the controller's value list (GET_VALUE_LIST_FIRST / NEXT) instead.
+
+    The units are normalised again: up to 1.2.0 they were cached with the
+    non-text byte the controller sends in front of some of them
+    (``"\x02A"``), and corrections added since then apply this way too.
     """
     return [
         ValueSpec(
             address   = s["address"],
             factor    = s["factor"],
-            unit      = s["unit"],
+            unit      = normalize_unit(s["unit"], s["title"]),
             title     = s["title"],
             menu_type = s["menu_type"],
         )
@@ -69,20 +75,52 @@ def cached_specs(data: Mapping[str, Any]) -> list[ValueSpec]:
     ]
 
 
+def parse_addresses(stored: Iterable[str]) -> set[int]:
+    """Return the addresses in a stored list of hex strings ("0x00A3").
+
+    This is how a config entry keeps the selected sensors and parameters.
+    Malformed entries are skipped rather than failing the setup.
+    """
+    addresses: set[int] = set()
+    for addr_str in stored:
+        try:
+            addresses.add(int(addr_str, 16))
+        except (ValueError, TypeError):
+            _LOGGER.debug("Ignoring invalid address in a stored selection: %r", addr_str)
+    return addresses
+
+
+def _by_address(stored: Mapping[str, str]) -> dict[int, str]:
+    """Return ``stored`` with its hex-string keys ("0x00A3") as addresses.
+
+    Malformed keys are skipped.
+    """
+    by_address: dict[int, str] = {}
+    for addr_str, text in stored.items():
+        try:
+            by_address[int(addr_str, 16)] = text
+        except (ValueError, TypeError):
+            _LOGGER.debug("Ignoring invalid parameter address key: %r", addr_str)
+    return by_address
+
+
 def cached_parameter_titles(data: Mapping[str, Any]) -> dict[int, str]:
     """Return the writable-parameter titles the config flow cached in entry ``data``.
 
-    Keys are stored as hex strings like "0x00A3"; malformed ones are skipped.
     The config flow stores every writable parameter it found, not only the
     selected ones.
     """
-    titles: dict[int, str] = {}
-    for addr_str, title in data.get(CONF_PARAMETER_TITLES, {}).items():
-        try:
-            titles[int(addr_str, 16)] = title
-        except (ValueError, TypeError):
-            _LOGGER.debug("Ignoring invalid parameter title key: %r", addr_str)
-    return titles
+    return _by_address(data.get(CONF_PARAMETER_TITLES, {}))
+
+
+def cached_parameter_paths(data: Mapping[str, Any]) -> dict[int, str]:
+    """Return the menu path of each writable parameter cached in entry ``data``.
+
+    A path names the menus that lead to the parameter on the controller
+    ("Heizen › Heizkreis 2 › Temperaturen").  Empty for entries created
+    before 1.3.0 until their parameter list is read again in the options.
+    """
+    return _by_address(data.get(CONF_PARAMETER_PATHS, {}))
 
 
 def create_client(data: Mapping[str, Any]) -> FroelingClient:
@@ -228,18 +266,9 @@ class FroelingCoordinator(DataUpdateCoordinator[FroelingData]):
 
         # The 16-bit integer addresses of parameters the user selected for polling.
         # Stored as a set for O(1) membership tests.
-        param_strs = config_entry.data.get(CONF_SELECTED_PARAMETERS, [])
-        self._parameter_addresses: set[int] = set()
-        for addr_str in param_strs:
-            try:
-                # Config entry stores addresses as hex strings like "0x00A3"
-                self._parameter_addresses.add(int(addr_str, 16))
-            except (ValueError, TypeError):
-                # Skip malformed entries rather than crashing at startup
-                _LOGGER.debug(
-                    "FroelingCoordinator: ignoring invalid parameter address: %r",
-                    addr_str,
-                )
+        self._parameter_addresses: set[int] = parse_addresses(
+            config_entry.data.get(CONF_SELECTED_PARAMETERS, [])
+        )
 
         # -----------------------------------------------------------------------
         # Bug 1 fix: load parameter title mapping from the config entry.
@@ -386,14 +415,11 @@ class FroelingCoordinator(DataUpdateCoordinator[FroelingData]):
             for addr in self._parameter_addresses:
                 try:
                     # GET_PARAMETER returns the current value, limits, unit etc.
-                    param = await self.client.get_parameter(addr)
-
-                    # Cache the title once we have it (first successful read).
-                    # Subsequent reads use the cached title to avoid losing it.
-                    # Note: get_parameter returns an empty title string because
-                    # the GET_PARAMETER wire response does not carry the name.
-                    # We rely on _parameter_titles populated from config flow data.
+                    # The GET_PARAMETER reply does not carry the name; it
+                    # comes from _parameter_titles (config flow data).  The
+                    # client needs it to tell one-letter units apart.
                     title = self._parameter_titles.get(addr, f"Parameter 0x{addr:04X}")
+                    param = await self.client.get_parameter(addr, title)
 
                     parameters[addr] = WritableParameter(
                         address=addr,
@@ -504,14 +530,7 @@ class FroelingCoordinator(DataUpdateCoordinator[FroelingData]):
             # No selection stored -- poll everything (backwards compat)
             return self._specs
 
-        # Convert hex strings to int addresses for fast lookup
-        selected_addrs = set()
-        for addr_str in selected:
-            try:
-                selected_addrs.add(int(addr_str, 16))
-            except ValueError:
-                pass
-
+        selected_addrs = parse_addresses(selected)
         return [s for s in self._specs if s.address in selected_addrs]
 
     def set_parameter_title(self, address: int, title: str) -> None:

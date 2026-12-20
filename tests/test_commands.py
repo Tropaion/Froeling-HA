@@ -32,6 +32,7 @@ from custom_components.froeling.pyfroeling.commands import (
     build_get_value_request,
     build_get_version_request,
     build_set_parameter_request,
+    normalize_unit,
     parse_error_response,
     parse_io_response,
     parse_menu_entry_response,
@@ -368,10 +369,64 @@ class TestParseValueSpecResponse:
     def test_unit_degree_normalised_to_degree_c(self) -> None:
         """A unit of '°' (lone degree sign) is expanded to '°C'."""
         # Build payload with unit b'\xB0 ' (latin-1 degree sign + space).
-        # _normalize_unit strips whitespace and converts '°' → '°C'.
+        # normalize_unit strips whitespace and converts '°' → '°C'.
         payload = self._make_spec_payload(1, 10, 0x03, "°\x00", 0x0001, "Temp")
         result = parse_value_spec_response(payload)
         assert result["unit"] == "°C"
+
+    # Unit fields a real P1 Pellet sends for its sensors: the first byte is
+    # not text (it counts the decimals shown), the second is the unit.
+    @pytest.mark.parametrize(
+        ("raw_unit", "title", "unit"),
+        [
+            ("\x02A", "Stromaufnahme der Austragschnecke", "A"),
+            ("\x01%", "Restsauerstoffgehalt", "%"),
+            ("\x00%", "Kesselstellgröße", "%"),
+            ("\x00°", "Kesseltemperatur", "°C"),
+            # "m" is all that fits of "mV" and "m/s"; the title tells which.
+            ("\x02m", "Lambdasondenspannung", "mV"),
+            ("\x02m", "Luftgeschwindigkeit in der Ansaugöffnung", "m/s"),
+        ],
+    )
+    def test_unit_without_control_characters(
+        self, raw_unit: str, title: str, unit: str
+    ) -> None:
+        """A non-text byte in the unit field is dropped, not shown in the unit."""
+        payload = self._make_spec_payload(1, 10, 0x03, raw_unit, 0x0001, title)
+        assert parse_value_spec_response(payload)["unit"] == unit
+
+
+class TestNormalizeUnit:
+    """normalize_unit also repairs units that were stored before a fix."""
+
+    def test_control_characters_removed(self) -> None:
+        """A unit cached with its leading non-text byte comes out clean."""
+        assert normalize_unit("\x02A") == "A"
+        assert normalize_unit("\x01%", "Restsauerstoffgehalt") == "%"
+
+    def test_clean_units_unchanged(self) -> None:
+        """Normalising an already normalised unit changes nothing."""
+        for unit in ("°C", "%", "A", "mV", "m/s", "min", "h", "U/min", "l/h", ""):
+            assert normalize_unit(unit) == unit
+
+    def test_air_flow_setpoint_is_a_speed(self) -> None:
+        """The air setpoints are compared with the air speed sensor: m/s."""
+        title = "Luftmenge welche im Vorbereiten bei der P4 Pellet 8/15 erreicht werden soll"
+        assert normalize_unit("m", title) == "m/s"
+
+    def test_factor_60_is_minutes_whatever_the_title(self) -> None:
+        """A value kept in seconds is a duration; the title rules come after."""
+        assert normalize_unit("m", factor=60) == "min"
+        assert normalize_unit("m", "Laufzeit der Luftmenge", factor=60) == "min"
+        assert normalize_unit("m", factor=100) == "m"
+        assert normalize_unit("s", factor=60) == "s"
+
+    def test_parameter_reply_for_another_address(self) -> None:
+        """The parser refuses a reply that is not about the address asked for."""
+        reply = bytes.fromhex("0000326d00003c0258000001f4000f000000")   # 0x0032
+        assert parse_parameter_response(reply, expected_address=0x0032)["address"] == 0x0032
+        with pytest.raises(ValueError, match="0x0032"):
+            parse_parameter_response(reply, expected_address=0x0033)
 
 
 # ===========================================================================
@@ -633,6 +688,21 @@ class TestParseParameterResponse:
         assert result["max_value"]     == pytest.approx(high)
         assert result["default_value"] == pytest.approx(default)
         assert result["min_value"] <= result["value"] <= result["max_value"]
+
+    def test_minutes_unit(self) -> None:
+        """Unit 'm' with factor 60 is minutes (stored in seconds): "min"."""
+        # "Maximale Zünddauer" of a real P1 Pellet: 600 s shown as 10 minutes.
+        result = parse_parameter_response(
+            bytes.fromhex("0000326d00003c0258000001f4000f000000")
+        )
+        assert result["value"] == pytest.approx(10.0)
+        assert result["unit"] == "min"
+
+    def test_unit_m_without_minute_factor_is_kept(self) -> None:
+        """Unit 'm' with another factor is not minutes (air speed in m/s)."""
+        # "Luftmenge ... erreicht werden soll" of a real P1 Pellet: 1.50.
+        payload = self._make_param_payload(0x02CF, b"m", 2, 100, 150, 0, 500, 150)
+        assert parse_parameter_response(payload)["unit"] == "m"
 
     def test_limits_scaled_by_digits(self) -> None:
         """min/max/default values are also divided by factor."""

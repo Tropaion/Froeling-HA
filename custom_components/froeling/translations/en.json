@@ -102,7 +102,8 @@
           "general": "Polling interval",
           "sensors": "Sensors",
           "parameters": "Writable parameters: basic settings",
-          "expert_parameters": "Writable parameters: expert settings"
+          "expert_parameters": "Writable parameters: expert settings",
+          "rescan_parameters": "Writable parameters: read the list again"
         }
       },
       "general": {
@@ -120,14 +121,14 @@
       },
       "select_parameters": {
         "title": "Writable parameters: basic settings",
-        "description": "{count} basic settings with their current value and limits. A ticked parameter gets an entity that can change it on the heater. Expert settings have their own menu entry.",
+        "description": "{count} basic settings with their current value and limits. A ticked parameter gets an entity that can change it on the heater. A title that occurs more than once carries its menu on the heater, e.g. the heating circuit. Expert settings have their own menu entry.",
         "data": {
           "selected_parameters": "Basic settings"
         }
       },
       "select_expert_parameters": {
         "title": "Writable parameters: expert settings",
-        "description": "{count} internal heater settings with their current value and limits. Type in the field to search; a title that occurs more than once carries its address. Change these only if you know what they do.",
+        "description": "{count} internal heater settings with their current value and limits. Type in the field to search; a title that occurs more than once carries its menu on the heater, e.g. the heating circuit (its address, until the parameter list has been read again). Change these only if you know what they do.",
         "data": {
           "selected_parameters": "Expert settings"
         }
@@ -136,10 +137,12 @@
     "progress": {
       "sensors": "Reading the current sensor values from the heater...",
       "parameters": "Reading the basic settings from the heater...",
-      "expert_parameters": "Reading all expert settings from the heater. This can take up to a minute..."
+      "expert_parameters": "Reading all expert settings from the heater. This can take up to a minute...",
+      "rescan_parameters": "Reading the heater's whole menu and all writable parameters. This can take a few minutes..."
     },
     "abort": {
-      "cannot_read": "The heater could not be read. Check the connection, or wait a moment if the integration is just starting, and try again."
+      "cannot_read": "The heater could not be read. Check the connection, or wait a moment if the integration is just starting, and try again.",
+      "rescan_done": "The parameter list was read again: {count} writable parameters. Titles that occur more than once now show the menu they sit in."
     }
   },
   "entity": {

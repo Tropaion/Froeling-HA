@@ -26,6 +26,9 @@ Data model classes (returned by FroelingClient methods):
     ConfigParameter         -- configurable EEPROM parameter with limits
     MenuItem                -- single entry from the heater's menu tree
     WritableParameter       -- writable parameter with current value and limits
+
+Menu helpers:
+    menu_paths              -- where each setting sits in the controller's menu
 """
 
 # ---------------------------------------------------------------------------
@@ -49,6 +52,11 @@ from .models import (
     WritableParameter,
 )
 
+# ---------------------------------------------------------------------------
+# Re-export the menu helpers
+# ---------------------------------------------------------------------------
+from .menu import menu_paths
+
 # Define __all__ so that ``from pyfroeling import *`` is predictable.
 __all__ = [
     # Client
@@ -67,4 +75,6 @@ __all__ = [
     "SensorValue",
     "ValueSpec",
     "WritableParameter",
+    # Menu helpers
+    "menu_paths",
 ]

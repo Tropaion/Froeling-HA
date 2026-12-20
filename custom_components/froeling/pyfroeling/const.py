@@ -156,6 +156,17 @@ class MenuStructType(IntEnum):
     DIG_IN    = 0x13
 
 
+# Menu-entry types that stand for a writable parameter, read and written with
+# GET_PARAMETER / SET_PARAMETER (linux-p4d service.h; not all of them are in
+# the enum above).  Parameters have an address space of their own: a sensor
+# or an I/O channel can carry the same address as a parameter.
+WRITABLE_MENU_TYPES: frozenset[int] = frozenset({
+    0x07, 0x08, 0x0A, 0x0B,  # PAR, PAR_DIG, PAR_ZEIT, PAR_WEEKDAY
+    0x2F,                    # WORKMODE (operating mode)
+    0x32, 0x39, 0x40,        # PAR_SET, PAR_SET1, PAR_SET2
+})
+
+
 # ---------------------------------------------------------------------------
 # Byte-escaping tables  (lib/common.c, escape/unescape logic)
 # ---------------------------------------------------------------------------

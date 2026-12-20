@@ -3,7 +3,9 @@
 import pytest
 import pytest_asyncio
 
-from .fake_heater import FakeHeater
+from custom_components.froeling.pyfroeling import FroelingClient
+
+from .fake_heater import RESYNC_QUIET, TIMEOUT, FakeHeater
 
 
 @pytest.fixture(autouse=True)
@@ -25,3 +27,14 @@ async def heater():
     await fake.start()
     yield fake
     await fake.stop()
+
+
+@pytest_asyncio.fixture
+async def client(heater: FakeHeater):
+    """A connected client talking to the fake heater."""
+    c = FroelingClient(
+        host="127.0.0.1", port=heater.port, timeout=TIMEOUT, resync_quiet=RESYNC_QUIET,
+    )
+    await c.connect()
+    yield c
+    await c.disconnect()

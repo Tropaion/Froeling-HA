@@ -7,17 +7,120 @@ All Fröling entity subclasses (sensors, binary sensors) inherit from
 - Device grouping (all entities appear under one "Fröling Heater" device card)
 - Coordinator subscription (coordinator push updates trigger state writes)
 
+It also holds what the platforms have to agree on: whether a writable
+parameter is a number or a select (:func:`is_number_parameter`), and the
+clean-up of entities that are no longer selected
+(:func:`async_remove_stale_entities`).
+
 HA entity docs:
   https://developers.home-assistant.io/docs/core/entity
 """
 
 from __future__ import annotations
 
+import logging
+import re
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_DEVICE_NAME, DEFAULT_DEVICE_NAME, DOMAIN
-from .coordinator import FroelingCoordinator
+from .const import (
+    CONF_DEVICE_NAME,
+    CONF_SELECTED_PARAMETERS,
+    CONF_SELECTED_SENSORS,
+    CONF_WRITE_ENABLED,
+    DEFAULT_DEVICE_NAME,
+    DOMAIN,
+)
+from .coordinator import FroelingCoordinator, parse_addresses
+from .pyfroeling import WritableParameter
+
+_LOGGER = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Entity kinds
+# ---------------------------------------------------------------------------
+# The kind tag is the middle part of a unique ID, "<entry_id>_<kind>_0x<addr>"
+# (see FroelingEntity.__init__).  These three kinds exist once per selected
+# sensor or parameter; the fixed state and error entities use "UD" and "ERR".
+KIND_SENSOR = "VA"   # a measured value the user selected
+KIND_NUMBER = "NR"   # a writable parameter with a numeric range
+KIND_SELECT = "SR"   # a writable parameter with a few choices
+
+# The end of a unique ID: kind tag and register address.
+_UNIQUE_ID_TAIL = re.compile(r"_(?P<kind>[A-Z]+)_0x(?P<address>[0-9a-f]{4})$")
+
+
+def is_number_parameter(param: WritableParameter) -> bool:
+    """Return True if ``param`` is a number entity, False if it is a select.
+
+    A parameter with decimals or with more than ten steps between its limits
+    is a numeric range (temperature setpoints, durations, percentages); the
+    rest are small choice sets (on/off, operating mode).  The number and the
+    select platform both ask this, so every parameter gets exactly one entity.
+    """
+    return param.digits > 0 or param.max_value - param.min_value > 10
+
+
+@callback
+def async_remove_stale_entities(hass: HomeAssistant, coordinator: FroelingCoordinator) -> None:
+    """Remove the entry's entities that no longer stand for anything selected.
+
+    Home Assistant keeps an entity in its registry until the integration
+    removes it; a sensor or parameter deselected in the options would stay
+    behind as "unavailable" for good.  Removed are:
+
+      - sensors that are no longer selected (not when nothing is selected:
+        such an entry has an entity for every sensor);
+      - numbers and selects of parameters that are no longer selected, or all
+        of them when write mode is off;
+      - the number of a parameter that is a select now, and the other way
+        round (the limits of a parameter decide which, see
+        :func:`is_number_parameter`).
+
+    A parameter that is still selected but could not be read this time keeps
+    its entity: it is only missing for now, and removing it would throw away
+    its name, area and customisations.  The fixed state and error entities
+    are never touched.  Call this after the platforms were set up.
+    """
+    entry = coordinator.config_entry
+    data = entry.data
+    sensors = parse_addresses(data.get(CONF_SELECTED_SENSORS, []))
+    parameters = (
+        parse_addresses(data.get(CONF_SELECTED_PARAMETERS, []))
+        if data.get(CONF_WRITE_ENABLED, False)
+        else set()
+    )
+    # The parameters read on this start, which decides their kind.
+    read = coordinator.data.parameters
+
+    registry = er.async_get(hass)
+    for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+        tail = _UNIQUE_ID_TAIL.search(registered.unique_id)
+        if tail is None:
+            continue
+        kind, address = tail["kind"], int(tail["address"], 16)
+
+        if kind == KIND_SENSOR:
+            stale = bool(sensors) and address not in sensors
+        elif kind in (KIND_NUMBER, KIND_SELECT):
+            # Deselected, or of the other kind than the parameter read now.
+            param = read.get(address)
+            stale = address not in parameters or (
+                param is not None and (kind == KIND_NUMBER) != is_number_parameter(param)
+            )
+        else:
+            # A fixed entity (state, errors) or one of an unknown kind.
+            continue
+
+        if stale:
+            _LOGGER.info(
+                "Removing entity %s: it no longer stands for a selected sensor or parameter",
+                registered.entity_id,
+            )
+            registry.async_remove(registered.entity_id)
 
 
 class FroelingEntity(CoordinatorEntity[FroelingCoordinator]):

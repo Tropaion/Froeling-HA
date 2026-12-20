@@ -65,10 +65,10 @@ import asyncio
 import logging
 import struct
 from collections.abc import Iterable, Mapping
+from functools import partial
 from typing import Any, Callable, Optional
 
 from .commands import (
-    _normalize_unit,
     build_check_request,
     build_get_error_request,
     build_get_menu_list_request,
@@ -78,6 +78,7 @@ from .commands import (
     build_get_value_request,
     build_get_version_request,
     build_set_parameter_request,
+    normalize_unit,
     parse_error_response,
     parse_menu_entry_response,
     parse_parameter_response,
@@ -90,7 +91,13 @@ from .commands import (
 from .connection import FroelingConnection
 from .connection import ConnectionError as _ConnErr
 from .connection import TimeoutError as _TimeoutErr
-from .const import COMM_ID, ERROR_STATE_CODES, Command, MenuStructType
+from .const import (
+    COMM_ID,
+    ERROR_STATE_CODES,
+    WRITABLE_MENU_TYPES,
+    Command,
+    MenuStructType,
+)
 from .models import (
     ConfigParameter,
     ErrorEntry,
@@ -550,13 +557,17 @@ class FroelingClient:
         _log.debug("discover_sensors: %d specs", len(specs))
         return specs
 
-    async def get_parameter(self, address: int) -> ConfigParameter:
+    async def get_parameter(self, address: int, title: str = "") -> ConfigParameter:
         """Read a single configurable parameter by address.
 
         Parameters
         ----------
         address:
             16-bit parameter address in the controller's EEPROM.
+        title:
+            The parameter's title from the menu list, if known.  The reply
+            does not carry it, and its one-letter unit can need it to be
+            told apart (e.g. "m" is "m/s" for an air speed setpoint).
 
         Returns
         -------
@@ -567,21 +578,26 @@ class FroelingClient:
         ------
         FroelingConnectionError / FroelingProtocolError
         """
+        # The parser rejects a reply about another address.  Inside the
+        # exchange, that also makes the client re-synchronise before its
+        # next request.
         cmd, payload = build_get_parameter_request(address)
-        data = await self._send_and_receive(cmd, payload, parse_parameter_response)
+        data = await self._send_and_receive(
+            cmd, payload, partial(parse_parameter_response, expected_address=address)
+        )
 
         return ConfigParameter(
             address       = data["address"],
             value         = data["value"],
-            unit          = data["unit"],
+            unit          = normalize_unit(data["unit"], title),
             digits        = data["digits"],
             factor        = data["factor"],
             min_value     = data["min_value"],
             max_value     = data["max_value"],
             default_value = data["default_value"],
-            # The parameter title is not in the GET_PARAMETER response; it must
-            # come from the menu-structure list.  Leave blank here.
-            title         = "",
+            # The parameter title is not in the GET_PARAMETER response; it
+            # comes from the menu-structure list, via the caller.
+            title         = title,
         )
 
     async def get_errors(self) -> list[ErrorEntry]:
@@ -626,7 +642,13 @@ class FroelingClient:
           - Stop when the controller returns ``more=0`` (end-of-list) or after
             ``_MAX_PAGES`` pages (safety guard against misbehaving firmware).
           - Skip "empty" entries (more=1 but payload too short – linux-p4d wrnEmpty).
-          - Deduplicate by address so each register appears only once.
+
+        The list is returned as the controller sends it.  The same register
+        can be listed in several menus, and parameters, sensors and I/O
+        channels are numbered independently (on a P1 Pellet 0x0000 is both
+        the sensor "Kesseltemperatur" and a parameter), so an address alone
+        does not identify an entry.  Whoever needs each register once picks
+        its kind first (see :meth:`get_writable_parameters`).
 
         Returns
         -------
@@ -639,36 +661,11 @@ class FroelingClient:
             On communication failure during any page request.
         """
         items: list[MenuItem] = []
-        # Track seen addresses to avoid duplicate entries (same address can
-        # appear more than once in the menu tree under different parent nodes).
-        seen_addresses: set[int] = set()
 
         for data in await self._read_pages(
             build_get_menu_list_request, parse_menu_entry_response, "discover_menu"
         ):
             address = data["address"]
-
-            # The menu tree frequently lists the same address under multiple
-            # parent nodes.  Deduplicate by address so callers see each register
-            # only once.
-            #
-            # Bug 2 fix: do NOT deduplicate address 0x0000.  Menu GROUP nodes
-            # (container/folder entries that are not associated with any
-            # register) all share address 0x0000.  If we deduplicated on
-            # 0x0000 we would keep only the first group node and silently drop
-            # every subsequent one, causing get_writable_parameters to miss
-            # entire parameter sub-trees.  All other addresses are still
-            # deduplicated as before.
-            if address != 0 and address in seen_addresses:
-                _log.debug(
-                    "discover_menu: skipping duplicate address 0x%04X '%s'",
-                    address, data["title"],
-                )
-                continue
-            # Only add non-zero addresses to the seen set; 0x0000 group nodes
-            # are allowed to appear multiple times.
-            if address != 0:
-                seen_addresses.add(address)
 
             items.append(MenuItem(
                 menu_type = data["menu_type"],
@@ -749,8 +746,12 @@ class FroelingClient:
             await self._consume_extra_frame(f"second echo for 0x{address:04X}")
 
             # --- Step 4: Re-read to confirm the value was stored in EEPROM ---
+            # A reply about another address is not this write's confirmation.
             gp_cmd, gp_payload = build_get_parameter_request(address)
-            confirmed = await self._exchange(gp_cmd, gp_payload, parse_parameter_response)
+            confirmed = await self._exchange(
+                gp_cmd, gp_payload,
+                partial(parse_parameter_response, expected_address=address),
+            )
 
         confirmed_value = confirmed["value"]
 
@@ -766,10 +767,8 @@ class FroelingClient:
     ) -> list[WritableParameter]:
         """Build writable parameter objects from a filtered menu-tree list.
 
-        Filters ``menu_items`` to only the writable parameter types:
-          - 0x07 (PAR)      – numeric configuration parameters
-          - 0x08 (PAR_DIG)  – digital / boolean parameters
-          - 0x0A (PAR_ZEIT) – time-programme parameters
+        Filters ``menu_items`` to the writable parameter types in
+        ``WRITABLE_MENU_TYPES`` (const.py).
 
         For each writable menu item, calls :meth:`get_parameter` to fetch the
         current value, limits, unit, scale factor, and display digits.  The two
@@ -790,21 +789,6 @@ class FroelingClient:
         list[WritableParameter]
             All successfully read writable parameters.
         """
-        # Set of MenuStructType codes that correspond to writable parameters.
-        # From const.py / service.h:
-        #   PAR      = 0x07  Numeric parameter (temperature, %, etc.)
-        #   PAR_DIG  = 0x08  Boolean/choice parameter (ja/nein, 0/1)
-        #   PAR_ZEIT = 0x0A  Time parameter (HH:MM)
-        #   PAR_SET  = 0x32  Parameter set
-        #   PAR_SET1 = 0x39  Parameter set variant 1
-        #   PAR_SET2 = 0x40  Parameter set variant 2
-        #   WORKMODE = 0x2F  Operating mode (Sommer/Übergang/Winter)
-        WRITABLE_TYPES: frozenset[int] = frozenset({
-            0x07, 0x08, 0x0A, 0x0B,  # PAR, PAR_DIG, PAR_ZEIT, PAR_WEEKDAY
-            0x2F,                      # WORKMODE (operating mode)
-            0x32, 0x39, 0x40,          # PAR_SET, PAR_SET1, PAR_SET2
-        })
-
         # Log all unique menu types found for debugging
         type_counts: dict[int, int] = {}
         for item in menu_items:
@@ -814,11 +798,16 @@ class FroelingClient:
             {f"0x{t:02X}": c for t, c in sorted(type_counts.items())},
         )
 
-        # Skip non-writable menu types (sensors, I/O channels, etc.).
+        # Skip non-writable menu types (sensors, I/O channels, etc.) and take
+        # each parameter once, at its first listing: the menu lists a
+        # parameter in every menu that shows it.
+        writable: dict[int, MenuItem] = {}
+        for item in menu_items:
+            if item.menu_type in WRITABLE_MENU_TYPES:
+                writable.setdefault(item.address, item)
+
         return await self._read_writable(
-            (item.address, item.title, item.menu_type)
-            for item in menu_items
-            if item.menu_type in WRITABLE_TYPES
+            (item.address, item.title, item.menu_type) for item in writable.values()
         )
 
     async def read_parameters(self, titles: Mapping[int, str]) -> list[WritableParameter]:
@@ -861,7 +850,8 @@ class FroelingClient:
         for address, title, menu_type in items:
             try:
                 # Fetch the current value and metadata via GET_PARAMETER (0x55).
-                param: ConfigParameter = await self.get_parameter(address)
+                # The title lets it tell ambiguous one-letter units apart.
+                param: ConfigParameter = await self.get_parameter(address, title)
             except (FroelingConnectionError, FroelingProtocolError) as exc:
                 if not self.is_connected:
                     # The connection was reset; every remaining read would
@@ -873,16 +863,12 @@ class FroelingClient:
                 )
                 continue
 
-            # Apply unit normalisation using the title for context
-            # (e.g. "m" → "min" for runtime parameters).
-            unit: str = _normalize_unit(param.unit, title)
-
             results.append(WritableParameter(
                 address       = address,
                 title         = title,                # From the menu tree (has the name)
                 menu_type     = menu_type,
                 value         = param.value,
-                unit          = unit,
+                unit          = param.unit,
                 digits        = param.digits,
                 factor        = param.factor,
                 min_value     = param.min_value,
@@ -892,7 +878,7 @@ class FroelingClient:
 
             _log.debug(
                 "Parameter 0x%04X '%s' = %s %s (min=%s max=%s)",
-                address, title, param.value, unit, param.min_value, param.max_value,
+                address, title, param.value, param.unit, param.min_value, param.max_value,
             )
 
         return results

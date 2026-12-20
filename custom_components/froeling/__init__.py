@@ -84,6 +84,7 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
     from homeassistant.exceptions import ConfigEntryNotReady
 
     from .coordinator import FroelingCoordinator, create_client
+    from .entity import async_remove_stale_entities
     from .pyfroeling import FroelingConnectionError
 
     _LOGGER.debug("Setting up Fröling integration for %s", entry.unique_id)
@@ -119,6 +120,10 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
     # Delegate entity creation to the platforms.  "number" and "select" are
     # no-ops when write mode is disabled in the config entry.
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS_STR)
+
+    # Now that every selected sensor and parameter has its entity, remove
+    # the ones left over from an earlier selection.
+    async_remove_stale_entities(hass, coordinator)
 
     # Listen for options changes (e.g. polling interval) so they take
     # effect without a full restart.

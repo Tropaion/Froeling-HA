@@ -25,8 +25,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_SELECTED_PARAMETERS, CONF_WRITE_ENABLED
-from .coordinator import FroelingCoordinator
-from .entity import FroelingEntity
+from .coordinator import FroelingCoordinator, parse_addresses
+from .entity import KIND_SELECT, FroelingEntity, is_number_parameter
 from .pyfroeling import WritableParameter
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,13 +88,7 @@ async def async_setup_entry(
 
     coordinator: FroelingCoordinator = entry.runtime_data
 
-    # Parse the selected parameter addresses (stored as hex strings)
-    selected_addrs: set[int] = set()
-    for addr_str in entry.data.get(CONF_SELECTED_PARAMETERS, []):
-        try:
-            selected_addrs.add(int(addr_str, 16))
-        except (ValueError, TypeError):
-            pass
+    selected_addrs = parse_addresses(entry.data.get(CONF_SELECTED_PARAMETERS, []))
 
     if not selected_addrs:
         _LOGGER.debug("select.async_setup_entry: no selected parameters")
@@ -107,19 +101,12 @@ async def async_setup_entry(
         if addr not in selected_addrs:
             continue  # User didn't select this parameter
 
-        # Only create a select entity for parameters with a small integer range.
-        # This is the complement of the number platform's numeric range check:
-        #   - max - min <= 10  → select (discrete choices)
-        #   - max - min > 10   → number (continuous range)
-        #   - digits > 0       → number (fractional values)
-        value_range = param.max_value - param.min_value
-        is_choice = value_range <= 10 and param.digits == 0
-
-        if not is_choice:
-            # Will be handled by the number platform
+        # A small choice set without decimals is a select; a numeric range
+        # is left to the number platform.
+        if is_number_parameter(param):
             _LOGGER.debug(
-                "select: skipping 0x%04X '%s' (range=%s, digits=%d) – defer to number",
-                addr, param.title, value_range, param.digits,
+                "select: skipping 0x%04X '%s' (min=%s, max=%s, digits=%d) – defer to number",
+                addr, param.title, param.min_value, param.max_value, param.digits,
             )
             continue
 
@@ -165,9 +152,9 @@ class FroelingSelectEntity(FroelingEntity, SelectEntity):
         param:
             The :class:`~pyfroeling.WritableParameter` this entity represents.
         """
-        # Use "SR" (Select Register) as the sensor type tag to avoid unique_id
-        # collisions with "VA" (sensor) and "NR" (number) entities.
-        super().__init__(coordinator, "SR", param.address, param.title)
+        # The kind tag "SR" (Select Register) keeps the unique_id apart from
+        # the sensor ("VA") and number ("NR") entities.
+        super().__init__(coordinator, KIND_SELECT, param.address, param.title)
 
         # Store the parameter address for coordinator data lookups
         self._address = param.address

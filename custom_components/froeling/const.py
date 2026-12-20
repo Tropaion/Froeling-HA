@@ -69,6 +69,14 @@ CONF_SELECTED_PARAMETERS = "selected_parameters"
 # the menu tree on every startup.
 CONF_PARAMETER_TITLES = "parameter_titles"
 
+# Mapping from hex address string (e.g. "0x00A3") to the menu path of that
+# writable parameter on the controller ("Heizen › Heizkreis 2 › Temperaturen").
+# The controller repeats its settings under the same title for every heating
+# circuit, boiler and buffer; the path tells them apart in the selection
+# lists.  Stored with the titles; entries created before 1.3.0 get it when
+# their parameter list is read again in the options.
+CONF_PARAMETER_PATHS = "parameter_paths"
+
 # Cached list of sensor ValueSpec dicts discovered during the config flow.
 # Each entry is a dict with keys: address, factor, unit, title, menu_type.
 # Stored in the config entry so the coordinator can skip the slow sensor-

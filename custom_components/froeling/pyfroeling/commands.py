@@ -43,10 +43,11 @@ from .models import ErrorState
 # Unit correction
 # ---------------------------------------------------------------------------
 
-# The Lambdatronic protocol uses a 2-byte field for units.  Units longer than
-# 2 characters get truncated by the controller firmware, producing misleading
-# abbreviations.  This table maps known truncated units back to their correct
-# full form.
+# The Lambdatronic protocol has little room for units: one character for a
+# parameter, and a 2-byte field for a sensor whose first byte is not text (it
+# was 0x00, 0x01 or 0x02 on a P1 Pellet, matching the decimals shown) and is
+# dropped.  What is left is a one-letter abbreviation, often of a longer unit.
+# This table maps known truncated units back to their correct full form.
 #
 # Additionally, some units are just shorthand that the controller uses
 # internally and don't match standard abbreviations.
@@ -63,41 +64,67 @@ _TITLE_UNIT_CORRECTION: dict[tuple[str, str], str] = {
     # "m" is ambiguous: could be meters, minutes, or millivolts.
     # Only correct for specific sensor names where the meaning is unambiguous.
     ("Spannung",        "m"):  "mV",   # Truncated "mV" -> millivolts (if it were V, heater sends "V" directly)
+    # Air speed in the intake, and the setpoints it is compared with
+    # ("Luftmenge welche im Vorbereiten ... erreicht werden soll" = 1.50).
+    ("Luftgeschwindigkeit", "m"):  "m/s",
+    ("Luftmenge",           "m"):  "m/s",
     ("Betriebsstunden", "m"):  "h",    # Operating hours
     ("Laufzeit",        "m"):  "min",  # Runtime -> minutes
     ("Lastspiele",      ""):   "",     # Count, no unit
 }
 
 
-def _normalize_unit(unit: str, title: str = "") -> str:
+# Scale factor of a parameter that is stored in seconds and shown in minutes.
+_SECONDS_PER_MINUTE: int = 60
+
+
+def normalize_unit(unit: str, title: str = "", factor: int | None = None) -> str:
     """Normalise a raw unit string from the controller.
 
-    Applies two correction passes:
+    Drops the characters that are not text (linux-p4d p4io.c getValueSpec
+    does the same), then applies three correction passes:
     1. Direct unit replacement from _UNIT_CORRECTION (e.g., "°" -> "°C")
-    2. Context-aware correction from _TITLE_UNIT_CORRECTION using the sensor
+    2. "m" with a scale factor of 60 is minutes
+    3. Context-aware correction from _TITLE_UNIT_CORRECTION using the sensor
        title to disambiguate (e.g., "m" -> "mV" for voltage sensors)
+
+    A unit that is already normalised comes back unchanged, so this can also
+    be applied to units stored by an earlier version (which kept the
+    non-text byte: ``"\x02A"`` instead of ``"A"``).
 
     Parameters
     ----------
     unit:
-        Raw unit string decoded from the 2-byte payload field.
+        Raw unit string decoded from the payload field.
     title:
-        Sensor title, used for context-aware disambiguation.
+        Sensor or parameter title, used for context-aware disambiguation.
+    factor:
+        Scale factor of a parameter's value, if known.
 
     Returns
     -------
     str
         Corrected unit string.
     """
-    unit = unit.strip()
+    unit = "".join(ch for ch in unit if ch.isprintable()).strip()
 
     # Pass 1: Direct unit correction
     if unit in _UNIT_CORRECTION:
         unit = _UNIT_CORRECTION[unit]
 
-    # Pass 2: Context-aware correction based on sensor title
+    # Pass 2: "m" has no room to say what it abbreviates.  With a factor of
+    # 60 the value is stored in seconds and shown in minutes ("Maximale
+    # Zünddauer": raw 600 = 10); every such parameter of a P1 Pellet is a
+    # duration.  This is certain, so it comes before the title rules.
+    if unit == "m" and factor == _SECONDS_PER_MINUTE:
+        return "min"
+
+    # Pass 3: Context-aware correction based on sensor title
+    # Case is ignored: the word is often the end of a compound
+    # ("Lambdasondenspannung").
+    title_lower = title.lower()
     for (title_substr, raw_unit), corrected in _TITLE_UNIT_CORRECTION.items():
-        if title_substr in title and unit == raw_unit:
+        if unit == raw_unit and title_substr.lower() in title_lower:
             unit = corrected
             break
 
@@ -473,7 +500,7 @@ def parse_value_spec_response(payload: bytes) -> dict[str, Any]:
 
     # Normalize unit AFTER title is known, so context-aware corrections
     # (e.g., "m" -> "mV" for voltage sensors) can use the title.
-    unit: str = _normalize_unit(unit_raw, title)
+    unit: str = normalize_unit(unit_raw, title)
 
     return {
         "more": True,
@@ -769,7 +796,9 @@ def parse_set_parameter_response(payload: bytes) -> dict[str, Any]:
     }
 
 
-def parse_parameter_response(payload: bytes) -> dict[str, Any]:
+def parse_parameter_response(
+    payload: bytes, expected_address: int | None = None
+) -> dict[str, Any]:
     """Parse a GET_PARAMETER (0x55) response payload.
 
     Wire format (unescaped, CRC stripped):
@@ -810,6 +839,9 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
     ----------
     payload:
         Raw payload bytes with CRC stripped.
+    expected_address:
+        The address that was asked for, if the reply is to be checked
+        against it.
 
     Returns
     -------
@@ -817,6 +849,14 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
         Keys: ``address`` (int), ``value`` (float), ``unit`` (str),
         ``digits`` (int), ``factor`` (int), ``min_value`` (float),
         ``max_value`` (float), ``default_value`` (float).
+
+    Raises
+    ------
+    ValueError
+        The reply describes another parameter than ``expected_address``: it
+        answers a different request (a late reply on a slow line).  Taking
+        it would show that parameter's value and limits under this one's
+        name.
 
     Notes
     -----
@@ -827,9 +867,11 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
     # Byte 0: unknown, skip.
     # Bytes 1-2: parameter address.
     (address,) = struct.unpack(">H", payload[1:3])
-
-    # Byte 3: single-character unit in latin-1.
-    unit: str = _normalize_unit(payload[3:4].decode("latin-1", errors="replace"))
+    if expected_address is not None and address != expected_address:
+        raise ValueError(
+            f"reply describes parameter 0x{address:04X}, "
+            f"not the requested 0x{expected_address:04X}"
+        )
 
     # Byte 4: display decimal digits.
     digits: int = payload[4]
@@ -838,6 +880,12 @@ def parse_parameter_response(payload: bytes) -> dict[str, Any]:
     # 0 would divide by zero and means "unscaled".
     (factor_raw,) = struct.unpack(">H", payload[5:7])
     factor: int = factor_raw if factor_raw != 0 else 1
+
+    # Byte 3: single-character unit in latin-1; the factor helps to tell
+    # what an "m" stands for.
+    unit: str = normalize_unit(
+        payload[3:4].decode("latin-1", errors="replace"), factor=factor
+    )
 
     # Bytes 7-8: current value (signed 16-bit).
     (raw_value,)   = struct.unpack(">h", payload[7:9])
